@@ -1,0 +1,626 @@
+openapi: 3.1.0
+info:
+  title: Staking Launchpad Backend API
+  version: 0.1.0
+  description: |
+    Read-only API that replaces the beaconcha.in v1 endpoints used by the
+    Staking Launchpad. Paths, the `{status, data}` envelope and field names
+    match beaconcha.in so the frontend only needs its base URL changed.
+    See `docs/beaconchain-audit.md` for how each field is consumed.
+
+    One deployment per network (Mainnet, Hoodi).
+
+    ## Conventions
+
+    - Every response, success or error, is `application/json` and wrapped in
+      the `{status, data}` envelope.
+    - On success `status` is exactly `"OK"`. On error it is `"ERROR: <message>"`
+      and `data` is `null`.
+    - Endpoints that may return several items **always return an array**, even
+      for one or zero results. (beaconcha.in returns a bare object for a
+      single result. The frontend accepts both, so an array is always safe.)
+    - Unknown validators, pubkeys or addresses are not errors: they are left
+      out of the result. A lookup that matches nothing returns `200` with
+      `data: []`.
+    - Pubkeys are accepted with or without a `0x` prefix, in any case.
+      They are always returned `0x`-prefixed and lowercase. The same applies
+      to withdrawal credentials and addresses.
+    - Balances are in gwei, as JSON integers. Aggregate stake is in wei, as a
+      JSON number.
+    - `FAR_FUTURE_EPOCH` is encoded as `9223372036854775807`, as beaconcha.in
+      does.
+    - Routing: `/api/v1/validator/eth1/...` and
+      `/api/v1/validator/withdrawalCredentials/...` must be matched before
+      `/api/v1/validator/{pubkey}/deposits` and `/api/v1/validator/{indexOrPubkey}`.
+      The paths are inherited from beaconcha.in. The literal segments never match
+      the index or pubkey patterns, so resolution is unambiguous in practice.
+    - CORS: all responses carry `Access-Control-Allow-Origin` (the Launchpad
+      calls the API straight from the browser in development).
+security: []  # public, unauthenticated API
+servers:
+  - url: https://{host}
+    description: Mainnet
+    variables:
+      host:
+        default: mainnet.launchpad-api.example
+  - url: https://{host}
+    description: Hoodi
+    variables:
+      host:
+        default: hoodi.launchpad-api.example
+
+tags:
+  - name: Network
+    description: Network-wide statistics for the landing page
+  - name: Validator
+    description: Validator lookups for the Actions, Top Up and Upload pages
+
+paths:
+  /api/v1/epoch/latest:
+    get:
+      tags: [Network]
+      operationId: getLatestEpoch
+      summary: Latest epoch summary
+      description: |
+        Used for the total validator count on the landing page.
+        Served from the most recent validator-set snapshot.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkEnvelope'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/EpochSummary'
+              example:
+                status: OK
+                data:
+                  epoch: 412345
+                  validatorscount: 1065432
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/ethstore/latest:
+    get:
+      tags: [Network]
+      operationId: getLatestEthstore
+      summary: Total stake and network APR
+      description: |
+        Used for "ETH staked" and "APR" on the landing page.
+        `effective_balances_sum_wei` comes from the validator-set snapshot.
+        `apr` is computed with the formula ethereum.org uses.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkEnvelope'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/Ethstore'
+              example:
+                status: OK
+                data:
+                  day: 1840
+                  apr: 0.0291
+                  effective_balances_sum_wei: 3.4123e+25
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/validator/{indexOrPubkey}:
+    get:
+      tags: [Validator]
+      operationId: getValidators
+      summary: Validator details by index or pubkey
+      description: |
+        Returns the current state of up to 100 validators. Indices and pubkeys
+        may be mixed in one comma-separated list. Validators that are not in
+        the beacon state (unknown, or deposited but not yet processed) are
+        omitted.
+
+        Backed by `/eth/v1/beacon/states/head/validators` on the beacon node.
+      parameters:
+        - name: indexOrPubkey
+          in: path
+          required: true
+          description: Comma-separated validator indices and/or BLS pubkeys (max 100).
+          style: simple
+          explode: false
+          schema:
+            type: array
+            minItems: 1
+            maxItems: 100
+            items:
+              $ref: '#/components/schemas/IndexOrPubkey'
+          examples:
+            index:
+              value: ['123456']
+            pubkeys:
+              value:
+                - '0xa1d1ad0714035353258038e964ae9675dc0252ee22cea896825c01458e1807bfad2f9969338798548d9858a571f7425c'
+      responses:
+        '200':
+          description: OK. `data` is empty if none of the validators exist.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkEnvelope'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Validator'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '414':
+          $ref: '#/components/responses/UriTooLong'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/validator/{pubkey}/deposits:
+    get:
+      tags: [Validator]
+      operationId: getValidatorDeposits
+      summary: Deposits made for the given pubkeys
+      description: |
+        Used to detect double deposits before a deposit file is submitted.
+        Returns every deposit made to the deposit contract for any of the
+        given pubkeys: processed deposits, pending deposits and deposit logs
+        not yet seen by the beacon chain. Pubkeys with no deposits are omitted.
+
+        The frontend reads only `publickey`. It treats anything but `200`
+        with `status: "OK"` and a non-null `data` as "check unavailable".
+      parameters:
+        - name: pubkey
+          in: path
+          required: true
+          description: Comma-separated BLS pubkeys, `0x` prefix optional (max 100).
+          style: simple
+          explode: false
+          schema:
+            type: array
+            minItems: 1
+            maxItems: 100
+            items:
+              $ref: '#/components/schemas/PubkeyInput'
+      responses:
+        '200':
+          description: OK. `data` is empty if no pubkey has been deposited.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkEnvelope'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Deposit'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '414':
+          $ref: '#/components/responses/UriTooLong'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/validator/eth1/{eth1address}:
+    get:
+      tags: [Validator]
+      operationId: getValidatorsByDepositor
+      summary: Validators deposited from an execution-layer address
+      description: |
+        Used by Top Up to list the connected wallet's validators. Matches the
+        transaction sender of DepositEvent logs (served from the deposit-log
+        index). One entry per distinct pubkey, ordered by first deposit.
+      parameters:
+        - name: eth1address
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/AddressInput'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: OK. `data` is empty if the address made no deposits.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkEnvelope'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/ValidatorRef'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/validator/withdrawalCredentials/{withdrawalCredentialsOrEth1address}:
+    get:
+      tags: [Validator]
+      operationId: getValidatorsByWithdrawalCredentials
+      summary: Validators withdrawing to an address
+      description: |
+        Used by Actions to list the connected wallet's validators.
+
+        - Given a 20-byte address: matches validators with `0x01` or `0x02`
+          withdrawal credentials whose last 20 bytes equal the address
+          (case-insensitive).
+        - Given full 32-byte credentials: matches exactly.
+
+        Served from the validator-set snapshot, ordered by validator index
+        ascending so `offset` pagination is stable. There is no total count:
+        the client assumes another page exists while a page is full.
+      parameters:
+        - name: withdrawalCredentialsOrEth1address
+          in: path
+          required: true
+          description: |
+            A 20-byte execution-layer address or full 32-byte withdrawal
+            credentials. `0x` prefix optional, any case.
+          schema:
+            type: string
+            pattern: '^(0x)?([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: OK. `data` is empty if nothing matches or `offset` is past the end.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/OkEnvelope'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/ValidatorIndexRef'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+components:
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Page size.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 100
+    Offset:
+      name: offset
+      in: query
+      required: false
+      description: Number of items to skip.
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+
+  responses:
+    BadRequest:
+      description: |
+        Malformed input: invalid hex, wrong length, more than 100 items, or
+        `limit`/`offset` out of range.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            status: 'ERROR: invalid validator-parameter: 0xzz'
+            data: null
+    UriTooLong:
+      description: The request URI exceeds the server's limit.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    TooManyRequests:
+      description: Rate limit exceeded.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying.
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    InternalError:
+      description: Unexpected server error.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+    Unavailable:
+      description: |
+        The backing beacon node or index is unavailable, or the snapshot or
+        deposit index is too stale to serve.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+
+  schemas:
+    OkEnvelope:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          const: OK
+
+    ErrorEnvelope:
+      type: object
+      required: [status, data]
+      properties:
+        status:
+          type: string
+          pattern: '^ERROR: '
+        data:
+          type: 'null'
+
+    # ---- Primitive formats ----
+
+    Pubkey:
+      description: BLS pubkey, `0x`-prefixed lowercase hex (48 bytes).
+      type: string
+      pattern: '^0x[0-9a-f]{96}$'
+    PubkeyInput:
+      description: BLS pubkey, `0x` prefix optional, any case.
+      type: string
+      pattern: '^(0x)?[0-9a-fA-F]{96}$'
+    IndexOrPubkey:
+      description: Validator index (decimal), or BLS pubkey with optional `0x` prefix, any case.
+      type: string
+      pattern: '^([0-9]+|(0x)?[0-9a-fA-F]{96})$'
+    Address:
+      description: Execution-layer address, `0x`-prefixed lowercase hex.
+      type: string
+      pattern: '^0x[0-9a-f]{40}$'
+    AddressInput:
+      description: Execution-layer address, `0x` prefix optional, any case (checksummed accepted).
+      type: string
+      pattern: '^(0x)?[0-9a-fA-F]{40}$'
+    WithdrawalCredentials:
+      description: |
+        `0x`-prefixed lowercase hex (32 bytes). The first byte is the type
+        (`0x00` BLS, `0x01` execution, `0x02` compounding). For `0x01`/`0x02`
+        the last 20 bytes are the withdrawal address.
+      type: string
+      pattern: '^0x[0-9a-f]{64}$'
+    Hash32:
+      type: string
+      pattern: '^0x[0-9a-f]{64}$'
+    EpochNumber:
+      description: Epoch number. `9223372036854775807` means FAR_FUTURE_EPOCH (not set).
+      type: integer
+      format: int64
+      minimum: 0
+    Gwei:
+      type: integer
+      format: int64
+      minimum: 0
+
+    # ---- Network ----
+
+    EpochSummary:
+      type: object
+      required: [epoch, validatorscount]
+      properties:
+        epoch:
+          description: Epoch of the snapshot.
+          type: integer
+          format: int64
+        validatorscount:
+          description: Number of active validators in the snapshot.
+          type: integer
+          format: int64
+
+    Ethstore:
+      type: object
+      required: [apr, effective_balances_sum_wei]
+      properties:
+        day:
+          description: Days since genesis at the time of the snapshot.
+          type: integer
+        apr:
+          description: Network APR as a fraction (`0.03` = 3%).
+          type: number
+          format: double
+        effective_balances_sum_wei:
+          description: |
+            Sum of active validators' effective balances, in wei. A JSON number;
+            values above 2^53 lose precision, which the frontend tolerates.
+          type: number
+          format: double
+
+    # ---- Validator ----
+
+    ValidatorStatus:
+      description: |
+        Beacon-API validator status, passed through from the beacon node.
+        (beaconcha.in's own statuses such as `active_online` are not produced,
+        because they need attestation liveness tracking. The frontend handles
+        both sets.)
+      type: string
+      enum:
+        - pending_initialized
+        - pending_queued
+        - active_ongoing
+        - active_exiting
+        - active_slashed
+        - exited_unslashed
+        - exited_slashed
+        - withdrawal_possible
+        - withdrawal_done
+
+    Validator:
+      type: object
+      required:
+        - validatorindex
+        - pubkey
+        - withdrawalcredentials
+        - balance
+        - effectivebalance
+        - slashed
+        - activationeligibilityepoch
+        - activationepoch
+        - exitepoch
+        - withdrawableepoch
+        - status
+      properties:
+        validatorindex:
+          type: integer
+          format: int64
+        pubkey:
+          $ref: '#/components/schemas/Pubkey'
+        withdrawalcredentials:
+          $ref: '#/components/schemas/WithdrawalCredentials'
+        balance:
+          description: Current balance in gwei.
+          allOf:
+            - $ref: '#/components/schemas/Gwei'
+        effectivebalance:
+          description: Effective balance in gwei.
+          allOf:
+            - $ref: '#/components/schemas/Gwei'
+        slashed:
+          type: boolean
+        activationeligibilityepoch:
+          $ref: '#/components/schemas/EpochNumber'
+        activationepoch:
+          $ref: '#/components/schemas/EpochNumber'
+        exitepoch:
+          $ref: '#/components/schemas/EpochNumber'
+        withdrawableepoch:
+          $ref: '#/components/schemas/EpochNumber'
+        status:
+          $ref: '#/components/schemas/ValidatorStatus'
+        name:
+          description: Present for beaconcha.in compatibility. Always empty.
+          type: string
+          default: ''
+        lastattestationslot:
+          description: Present for beaconcha.in compatibility. Always 0 (not tracked).
+          type: integer
+          default: 0
+
+    ValidatorRef:
+      description: A pubkey deposited from the queried address.
+      type: object
+      required: [publickey, validatorindex, valid_signature]
+      properties:
+        publickey:
+          $ref: '#/components/schemas/Pubkey'
+        validatorindex:
+          description: Validator index, or `null` if the deposit is not yet in the beacon state.
+          type: [integer, 'null']
+          format: int64
+        valid_signature:
+          description: Whether the deposit signature verifies (BLS check over the deposit message).
+          type: boolean
+
+    ValidatorIndexRef:
+      description: A validator whose withdrawal credentials match the query.
+      type: object
+      required: [publickey, validatorindex]
+      properties:
+        publickey:
+          $ref: '#/components/schemas/Pubkey'
+        validatorindex:
+          type: integer
+          format: int64
+
+    Deposit:
+      description: One DepositEvent from the deposit contract.
+      type: object
+      required: [publickey]
+      properties:
+        publickey:
+          $ref: '#/components/schemas/Pubkey'
+        amount:
+          description: Deposit amount in gwei.
+          allOf:
+            - $ref: '#/components/schemas/Gwei'
+        withdrawal_credentials:
+          $ref: '#/components/schemas/WithdrawalCredentials'
+        signature:
+          description: BLS signature, `0x`-prefixed hex (96 bytes).
+          type: string
+          pattern: '^0x[0-9a-f]{192}$'
+        valid_signature:
+          type: boolean
+        from_address:
+          description: Sender of the transaction that emitted the event.
+          allOf:
+            - $ref: '#/components/schemas/Address'
+        tx_hash:
+          $ref: '#/components/schemas/Hash32'
+        tx_index:
+          type: integer
+        block_number:
+          type: integer
+          format: int64
+        block_ts:
+          description: Block timestamp, Unix seconds.
+          type: integer
+          format: int64
+        merkletree_index:
+          description: Deposit index from the event, `0x`-prefixed little-endian hex (8 bytes), as emitted.
+          type: string
+          pattern: '^0x[0-9a-f]{16}$'
+        removed:
+          description: Whether the log was removed by a reorg. Always `false` here; removed logs are deleted.
+          type: boolean

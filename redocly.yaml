@@ -1,0 +1,8 @@
+extends:
+  - recommended
+rules:
+  # /validator/eth1/{a} vs /validator/{pubkey}/deposits is inherited from
+  # beaconcha.in for wire compatibility; see the Routing note in info.description.
+  no-ambiguous-paths: off
+  # License not yet decided.
+  info-license: warn
