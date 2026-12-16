@@ -16,6 +16,7 @@ decides.
 go build ./...
 go vet ./...
 go test -race ./...
+golangci-lint run                   # config in .golangci.yml (once CI lands)
 go generate ./internal/api          # after any change to openapi.yaml
 npx @redocly/cli lint openapi.yaml  # spec must stay lint-clean
 ```
@@ -53,6 +54,13 @@ Go 1.26 is required. With `GOTOOLCHAIN=auto` (the default), Go downloads it.
   could tell a user a key was never deposited, and they could deposit it
   twice. `validator/eth1/{address}` returns 503 while the deposit cursor is
   behind.
+- **CI must pass:** golangci-lint, `go test -race`, generated code matching
+  the spec, `go mod tidy`, and the spec lint. Run `golangci-lint run` and the
+  tests before pushing. Don't silence a linter without a comment explaining
+  why.
+- **Metrics are labelled by OpenAPI `operationId`, never by URL path.** Paths
+  contain wallet addresses and pubkeys.
+- **Never log `database-url` or other credentials.**
 - **Every setting is a cobra flag.** Viper derives the `LAUNCHPAD_*`
   environment variable and the YAML key from it. Add new keys to
   `config.example.yaml`.

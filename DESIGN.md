@@ -6,6 +6,9 @@ calls, with the same paths, response envelope and field names, so the
 frontend only has to change its base URL. One deployment per network
 (Mainnet, Hoodi).
 
+Repository: <https://github.com/ethereum/launchpad-backend>. Images:
+`ghcr.io/ethereum/launchpad-backend`.
+
 Read this before contributing. It records what is built, what was decided
 and why, and what is left to do.
 
@@ -19,10 +22,12 @@ and why, and what is left to do.
 6. [Beacon index (api mode)](#beacon-index-api-mode)
 7. [Deposit indexer (deposit-indexer mode)](#deposit-indexer-deposit-indexer-mode)
 8. [Endpoint implementation notes](#endpoint-implementation-notes)
-9. [Configuration](#configuration)
-10. [Repository layout and workflow](#repository-layout-and-workflow)
-11. [Remaining work](#remaining-work)
-12. [Open questions](#open-questions)
+9. [Metrics](#metrics)
+10. [Configuration](#configuration)
+11. [Repository layout and workflow](#repository-layout-and-workflow)
+12. [CI and releases](#ci-and-releases)
+13. [Remaining work](#remaining-work)
+14. [Open questions](#open-questions)
 
 ## Background
 
@@ -62,7 +67,9 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | Deposit indexer and Postgres | Not started. The subcommand exists and exits with an error. |
 | Deposit signature verification | Not started. |
 | Deposit-backed handler (`validator/eth1/{address}`) | Not started. |
-| CORS, health checks, metrics, Dockerfile | Not started. |
+| CI (GitHub Actions, golangci-lint) | Not started. |
+| Container image and ghcr releases | Not started. |
+| CORS, health checks, Prometheus metrics | Not started. |
 | Tested against a real beacon or execution node | No. |
 
 ## Architecture
@@ -115,6 +122,11 @@ Each decision has its reason. Raise a question before changing one.
 | oapi-codegen v2.9 with a chi server and strict interface | Typed handlers and response types from the spec, so spec drift fails the build. chi, because Go's `net/http` mux rejects beaconcha.in's overlapping paths. v2.9 supports OpenAPI 3.1 and needs Go 1.26. |
 | Request validation by middleware against the embedded spec | Patterns, `maxItems` and ranges live only in `openapi.yaml`. Handlers can assume their inputs are well-formed. |
 | cobra and Viper for configuration | One definition per setting gives a flag, an env var and a YAML key. |
+| Network parameters (chain ID, deposit contract, start block, genesis fork version) come from a required `network` preset, overridable in config | `deposit-indexer`'s only node connection is the execution RPC (`execution-url`), so it can't ask a beacon node. A required setting with no default means a deployment can't silently index the wrong network. |
+| Postgres credentials in config (`database-url`), a different database user per mode | `deposit-indexer` gets a read-write user and `api` a read-only one. Supply it through `LAUNCHPAD_DATABASE_URL` or `PG*` variables from a secret store, and never log it. |
+| Prometheus metrics on a separate `metrics-listen` port, covering HTTP usage per operation and the age of both indexes | Index age is what tells you the 503 rules are about to trip. Metrics are labelled by OpenAPI operation, never by path, because paths contain wallet addresses and pubkeys. A separate port keeps metrics off the public network. |
+| CI on GitHub Actions: golangci-lint, `go test -race` against a Postgres service, a generated-code drift check, `go mod tidy`, spec lint, image build | Every change is checked the same way, including that `api.gen.go` matches `openapi.yaml`. |
+| Container images built and pushed to ghcr.io by GitHub Actions when a `v*` tag is pushed | Releases are reproducible and tied to tags, with no manual image pushes. One distroless image runs either mode. |
 | APR formula: `APR = (64 × 82181.25) / sqrt(total_ETH_staked × 1e9)` | The formula ethereum.org uses. 64 is `BASE_REWARD_FACTOR`, and 82181.25 is epochs per year (365.25 days ÷ 384 s). It gives about 2.85% at 34M ETH. |
 
 ## API contract
@@ -244,13 +256,20 @@ this index. It is served from the beacon state (see
   `index` are little-endian. All four of pubkey, withdrawal credentials,
   amount and signature are needed to verify the signature, but only the
   pubkey and the result are stored.
-- **Address and chain:** `0x00000000219ab540356cBB839Cbe05303d7705Fa` on
-  both Mainnet and Hoodi. Read it from the beacon node's
-  `/eth/v1/config/deposit_contract` at startup, or from config, and check the
-  execution node's chain ID matches.
-- **Start block:** Mainnet 11052984 (contract deployment). Hoodi: the
-  contract is in genesis, so block 0. Verify both before relying on them.
-  Make it configurable, with per-network defaults.
+- **Network parameters come from config, not a beacon node.**
+  `deposit-indexer`'s only node connection is `execution-url`. The `network`
+  setting selects these presets, and each can be overridden:
+
+  | Parameter | Mainnet | Hoodi |
+  |---|---|---|
+  | Chain ID | 1 | 560048 |
+  | Deposit contract | `0x00000000219ab540356cBB839Cbe05303d7705Fa` | `0x00000000219ab540356cBB839Cbe05303d7705Fa` |
+  | Start block | 11052984 (contract deployment) | 0 (contract in genesis) |
+  | Genesis fork version | `0x00000000` | `0x10000910` |
+
+  Verify every value against the chain before relying on it. At startup,
+  check that the execution node's `eth_chainId` matches the preset, and that
+  `deposit_cursor` (if present) has the same chain ID and contract.
 - **Sender:** `from` of the transaction that emitted the log. Batch
   `eth_getTransactionByHash` (or `eth_getBlockReceipts`) over JSON-RPC. Read
   `from` from the raw JSON. Note that deposits made through batching
@@ -444,8 +463,9 @@ The frontend doesn't read this field, but the spec requires it on
 - **Check:** `bls.Verify(pubkey, signing_root, signature)` with
   `signing_root = hash_tree_root(SigningData{hash_tree_root(DepositMessage{pubkey, withdrawal_credentials, amount}), domain})`
   and `domain = compute_domain(DOMAIN_DEPOSIT = 0x03000000, GENESIS_FORK_VERSION, zero root)`.
-- **Genesis fork version:** from `/eth/v1/beacon/genesis`, or config.
-  Mainnet is `0x00000000`, Hoodi `0x10000910`.
+- **Genesis fork version:** from the `network` preset (see
+  [Source](#source)), overridable in config. Mainnet is `0x00000000`, Hoodi
+  `0x10000910`.
 - **Library:** `github.com/supranational/blst/bindings/go` (needs cgo) with
   the ciphersuite `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`. Treat a
   pubkey or signature that fails to decompress as invalid.
@@ -516,6 +536,51 @@ beside the API:
   if the beacon node is unreachable at startup; go-eth2-client's
   `WithAllowDelayedStart` is the likely fix.
 
+## Metrics
+
+Decided: both modes expose Prometheus metrics (`prometheus/client_golang`)
+at `/metrics` on `metrics-listen`. That is a separate address from the API,
+so metrics are never public. The metrics must cover two things: **HTTP
+endpoint usage**, and **index age** for both the beacon index and the
+deposit index.
+
+**Label rule:** label HTTP metrics by the OpenAPI `operationId` (e.g.
+`getValidators`), never by the raw path. Paths contain pubkeys and wallet
+addresses. As labels they would make cardinality unbounded and record which
+users looked up which wallets. Requests that match no operation use
+`operation="unknown"`. The health endpoints use `healthz` and `readyz`.
+
+### api
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `launchpad_http_requests_total` | counter | `operation`, `code` | Requests served, by status code. Shows endpoint usage and the rate of 4xx, 503 and 5xx responses. |
+| `launchpad_http_request_duration_seconds` | histogram | `operation` | Latency per endpoint. |
+| `launchpad_beacon_index_ready` | gauge | | 1 once the first index is built, otherwise 0. |
+| `launchpad_beacon_index_slot` | gauge | | Slot of the current index. |
+| `launchpad_beacon_index_age_seconds` | gauge, computed at scrape time | | Now minus the start time of the indexed slot. It keeps rising if updates stop, so it alerts on a stuck beacon node even though no update happens. Absent until the first index. |
+| `launchpad_beacon_index_build_seconds` | histogram | `phase` = `fetch`, `build` | Time to fetch the SSZ state and to build the index. |
+| `launchpad_beacon_state_fetch_failures_total` | counter | | Failed state fetches or builds (the previous index stays in place). |
+| `launchpad_beacon_index_validators` | gauge | | Validators in the current index. |
+| `launchpad_deposit_index_age_seconds` | gauge, computed at scrape time | | Now minus the deposit cursor's block timestamp, as `api` sees it. This is the value its 503 rule uses. |
+
+### deposit-indexer
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `launchpad_deposit_cursor_block` | gauge | | Last indexed block. |
+| `launchpad_deposit_cursor_age_seconds` | gauge, computed at scrape time | | Now minus the cursor block's timestamp. |
+| `launchpad_deposit_head_lag_blocks` | gauge | | Execution head minus cursor block. Includes `confirmations`, so it stays at about that value when keeping up. |
+| `launchpad_deposits_indexed_total` | counter | | Deposit rows inserted. |
+| `launchpad_deposit_reorg_rewinds_total` | counter | | Reorg rewinds performed. |
+| `launchpad_execution_rpc_errors_total` | counter | `method` | Failed JSON-RPC calls. |
+
+Suggested alerts:
+
+- `launchpad_beacon_index_age_seconds` above about a minute
+- `launchpad_deposit_cursor_age_seconds` above `max-deposit-lag`
+- a rising rate of 5xx or 503 responses on `getValidatorDeposits`
+
 ## Configuration
 
 `cmd/launchpad-backend/config.go`. Each setting is a flag, a `LAUNCHPAD_*`
@@ -529,9 +594,35 @@ config struct, add it to `config.example.yaml`, and extend `config_test.go`
 if the parsing isn't trivial. Viper only finds environment variables for
 keys registered as flags, so every setting must be a flag.
 
-Settings still to add: `database-url` (both modes), `execution-url`,
-confirmations, rewind depth, the `eth_getLogs` range, the start block,
-maximum deposit lag, maximum beacon index lag in slots, and CORS origins.
+### Settings
+
+Decided. **Existing** settings are implemented. The rest are to be added
+with the work that needs them.
+
+| Key | Mode | Default | Notes |
+|---|---|---|---|
+| `config` | both | — | YAML file path. **Existing.** |
+| `log-level` | both | `info` | **Existing.** |
+| `network` | both | — (required) | `mainnet` or `hoodi`. Selects the presets in [Source](#source). No default, so a deployment can't silently run against the wrong network. |
+| `metrics-listen` | both | `:9090` | Prometheus `/metrics` address (see [Metrics](#metrics)). Keep it off the public network. |
+| `database-url` | both | — (required) | Postgres URL, e.g. `postgres://user:pass@host:5432/launchpad?sslmode=require`. Each mode uses its own database user: read-write for `deposit-indexer`, read-only for `api`. |
+| `listen` | api | `:8080` | **Existing.** |
+| `beacon-url` | api | `http://localhost:5052` | **Existing.** |
+| `state-timeout` | api | `2m` | **Existing.** |
+| `max-index-lag` | api | `4` | Slots the beacon index may trail the wall clock before the deposits endpoint and `/readyz` return 503. |
+| `max-deposit-lag` | api | `10m` | How old the deposit cursor's block may be before `eth1/{address}` returns 503. |
+| `cors-origins` | api | `*` | Allowed origins. The data is public, so `*` is the default. |
+| `execution-url` | deposit-indexer | — (required) | Execution node JSON-RPC URL (HTTP or WebSocket). |
+| `confirmations` | deposit-indexer | `12` | Blocks to stay behind head. |
+| `rewind` | deposit-indexer | `64` | Blocks to delete and re-index after a detected reorg. |
+| `log-range` | deposit-indexer | `2000` | Blocks per `eth_getLogs` call (halved on error). |
+| `chain-id`, `deposit-contract`, `start-block`, `genesis-fork-version` | deposit-indexer | from `network` | Overrides for the presets. |
+
+**Credentials:** `database-url` contains the password. Set it through
+`LAUNCHPAD_DATABASE_URL` (e.g. from a secret store) rather than a flag, which
+shows up in process listings. Never write it to logs: log the host and
+database only. pgx also reads the standard `PG*` variables, so a deployment
+can leave the password out of the URL and set `PGPASSWORD` instead.
 
 ## Repository layout and workflow
 
@@ -563,25 +654,79 @@ verification), `internal/store/` (Postgres, migrations) and
     `internal/beacon/indexer_test.go`). Avoid `time.Sleep`-based
     assertions where a condition can be polled.
 
+## CI and releases
+
+Decided: GitHub Actions for both, in
+[`ethereum/launchpad-backend`](https://github.com/ethereum/launchpad-backend).
+Nothing exists yet.
+
+### CI (`.github/workflows/ci.yml`)
+
+Runs on every pull request and on pushes to `main`. Every job must pass
+before merging. CI checks:
+
+| Job | Checks |
+|---|---|
+| lint | `golangci-lint`, with the version pinned in the workflow and config in `.golangci.yml` (v2 format). Enable the standard set (`errcheck`, `govet`, `ineffassign`, `staticcheck`, `unused`) plus `gosec`, `errorlint`, `bodyclose`, `misspell` and `revive`, with `gofmt`/`goimports` as formatters. Exclude `internal/api/api.gen.go`. |
+| test | `go test -race ./...`, with a `postgres:17` service container and `TEST_DATABASE_URL` set, so the store and migration tests run. Those tests skip themselves when `TEST_DATABASE_URL` is unset, so `go test` still works locally without Postgres. |
+| generated | `go generate ./... && git diff --exit-code`: generated code matches `openapi.yaml`. |
+| tidy | `go mod tidy && git diff --exit-code` |
+| spec | `npx @redocly/cli@<pinned> lint openapi.yaml` |
+| image | Builds the container image without pushing, to catch Dockerfile breakage. |
+
+- **Go version:** from `go.mod` (`actions/setup-go` with `go-version-file`).
+- **cgo:** the BLS library needs it; the Ubuntu runners have a C compiler.
+- **Hardening:** pin third-party actions to commit SHAs, and give workflows
+  the least `permissions` they need (`contents: read` for CI).
+
+### Releases (`.github/workflows/release.yml`)
+
+Pushing a tag `vX.Y.Z` runs the CI checks, then builds and pushes the image
+to GitHub Container Registry:
+
+- **Image:** `ghcr.io/ethereum/launchpad-backend`.
+- **Tags** (via `docker/metadata-action`): `X.Y.Z`, `X.Y`, and `latest` for
+  non-prerelease versions, plus `sha-<short>`.
+- **Steps:** `docker/setup-buildx-action`, then `docker/login-action` to
+  `ghcr.io` with `GITHUB_TOKEN` (the workflow needs `packages: write`), then
+  `docker/build-push-action` with provenance and an SBOM.
+- **Version stamping:** pass the tag in via `-ldflags "-X main.version=…"`,
+  and add a `launchpad-backend version` subcommand that prints it.
+
+### Container image (`Dockerfile`)
+
+- **Multi-stage build.** The builder is `golang:1.26-bookworm`, with
+  `CGO_ENABLED=1` (needed for blst).
+- **Runtime image:** `gcr.io/distroless/base-debian12:nonroot`. It provides
+  the glibc the cgo binary needs, runs as non-root and has no shell.
+- **One image for both modes:** `ENTRYPOINT ["/launchpad-backend"]`, with the
+  subcommand (`api` or `deposit-indexer`) given as the container's arguments.
+- **Platforms:** `linux/amd64` to start with. Whether to add `linux/arm64` is
+  open: cgo makes emulated cross-builds slow, so it would need native arm64
+  runners.
+
 ## Remaining work
 
 Suggested order, one commit (or PR) each:
 
+0. **CI.** `.github/workflows/ci.yml`, `.golangci.yml` and the Dockerfile
+   (see [CI and releases](#ci-and-releases)), fixing whatever golangci-lint
+   finds in the existing code. Do this first, so every later change is
+   checked.
 1. **Index contents.** Fill in `BuildIndex`: per-validator fields, lookups
    (including pending deposit pubkeys), aggregates and the status table. Write a table-driven status test.
    Measure memory and build time against a Mainnet beacon node.
 2. **Beacon-backed handlers.** `epoch/latest`, `ethstore/latest` (APR),
    `validator/{ids}`, `withdrawalCredentials` and `validator/{pubkeys}/deposits`
-   (with the staleness 503), with 503 before the first index. Includes the
-   spec change slimming the `Deposit` schema to `publickey`.
-3. **Postgres and migrations.** Add `internal/store`, `database-url`, the
+   (with the staleness 503), with 503 before the first index.
+3. **Postgres and migrations.** Add `internal/store`, `database-url`, `network`, the
    `0001_deposits.sql` migration, and apply-on-startup under an advisory lock
    (see [Migrations](#migrations)). Test against a real Postgres, e.g. in
    Docker.
    - Behind, up to date and ahead.
    - Two processes migrating at once.
-4. **Deposit indexer.** Decoding, backfill, follow, reorg handling and the
-   cursor. Test against a fake JSON-RPC server, then on Hoodi.
+4. **Deposit indexer.** `execution-url` and the indexer settings, network
+   presets, decoding, backfill, follow, reorg handling and the cursor. Test against a fake JSON-RPC server, then on Hoodi.
 5. **Signature verification** (`valid_signature`), with the test vectors
    above.
 6. **`validator/eth1/{address}`** with the cursor freshness 503.
@@ -589,14 +734,17 @@ Suggested order, one commit (or PR) each:
    - CORS (the browser calls the API directly)
    - `/healthz` and `/readyz` (see [Health and readiness](#health-and-readiness)),
      and starting without a reachable beacon node
-   - Prometheus metrics: head slot lag, index build time, deposit cursor lag
-   - Dockerfile
+   - Prometheus metrics (see [Metrics](#metrics)) and `metrics-listen`
+   - the release workflow and ghcr publishing (see [Releases](#releases-githubworkflowsreleaseyml))
    - a decision on rate limiting (the spec allows `429`)
 8. **End-to-end check on Hoodi.** Compare our responses with beaconcha.in's
    for a sample of addresses and pubkeys. Then point a Launchpad build at us
    with `REACT_APP_LAUNCHPAD_API_URL`.
 
 ## Open questions
+
+- **arm64 images.** Publish `linux/arm64` too? It needs native arm64 runners,
+  because cgo makes emulated builds slow.
 
 - **Large deposit files.** The frontend sends every pubkey in an uploaded
   deposit file in one deposits request, but the spec caps it at 100. Do we
