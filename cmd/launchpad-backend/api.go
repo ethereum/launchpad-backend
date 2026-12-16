@@ -12,8 +12,8 @@ import (
 	"github.com/rs/zerolog"
 	"golang.org/x/sync/errgroup"
 
-	"launchpad-backend/internal/api"
-	"launchpad-backend/internal/beacon"
+	"github.com/ethereum/launchpad-backend/internal/api"
+	"github.com/ethereum/launchpad-backend/internal/beacon"
 )
 
 func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {

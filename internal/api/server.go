@@ -14,7 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	oapimiddleware "github.com/oapi-codegen/nethttp-middleware"
 
-	"launchpad-backend/internal/beacon"
+	"github.com/ethereum/launchpad-backend/internal/beacon"
 )
 
 // ErrNotImplemented is returned by handlers that are still stubs.

@@ -1,4 +1,4 @@
-module launchpad-backend
+module github.com/ethereum/launchpad-backend
 
 go 1.26.0
 
