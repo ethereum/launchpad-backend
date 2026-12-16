@@ -83,7 +83,7 @@ func TestRoutesReachTheirStubs(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.want, func(t *testing.T) {
 			rec := &recorder{Server: NewServer(nil)}
-			code, env := do(t, NewHandler(rec, slog.New(slog.DiscardHandler)), tt.path)
+			code, env := do(t, newHandler(t, rec), tt.path)
 			if rec.called != tt.want {
 				t.Errorf("%s routed to %q, want %q", tt.path, rec.called, tt.want)
 			}
@@ -98,7 +98,7 @@ func TestRoutesReachTheirStubs(t *testing.T) {
 }
 
 func TestErrorsUseEnvelope(t *testing.T) {
-	h := NewHandler(NewServer(nil), slog.New(slog.DiscardHandler))
+	h := newHandler(t, NewServer(nil))
 	tests := []struct {
 		path string
 		code int
@@ -114,5 +114,85 @@ func TestErrorsUseEnvelope(t *testing.T) {
 		if !strings.HasPrefix(env.Status, "ERROR: ") || env.Data != nil {
 			t.Errorf("%s: envelope %+v", tt.path, env)
 		}
+	}
+}
+
+func newHandler(t *testing.T, s StrictServerInterface) http.Handler {
+	t.Helper()
+	h, err := NewHandler(s, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func repeat(item string, n int) string {
+	items := make([]string, n)
+	for i := range items {
+		items[i] = item
+	}
+	return strings.Join(items, ",")
+}
+
+func TestRequestValidation(t *testing.T) {
+	bareUpperPubkey := strings.ToUpper(strings.TrimPrefix(testPubkey, "0x"))
+	credentials := "0x010000000000000000000000" + strings.TrimPrefix(testAddress, "0x")
+	tests := []struct {
+		name  string
+		path  string
+		valid bool
+	}{
+		{"index", "/api/v1/validator/123456", true},
+		{"mixed indices and pubkeys", "/api/v1/validator/1,2," + testPubkey, true},
+		{"bare uppercase pubkey", "/api/v1/validator/" + bareUpperPubkey, true},
+		{"100 items", "/api/v1/validator/" + repeat("1", 100), true},
+		{"101 items", "/api/v1/validator/" + repeat("1", 101), false},
+		{"bad hex", "/api/v1/validator/0xzz", false},
+		{"short pubkey", "/api/v1/validator/" + testPubkey[:96], false},
+		{"negative index", "/api/v1/validator/-1", false},
+		{"one bad item", "/api/v1/validator/1,abc", false},
+
+		{"deposits bare pubkey", "/api/v1/validator/" + bareUpperPubkey + "/deposits", true},
+		{"deposits 100 pubkeys", "/api/v1/validator/" + repeat(testPubkey, 100) + "/deposits", true},
+		{"deposits 101 pubkeys", "/api/v1/validator/" + repeat(testPubkey, 101) + "/deposits", false},
+		{"deposits index not pubkey", "/api/v1/validator/123/deposits", false},
+
+		{"eth1 checksummed", "/api/v1/validator/eth1/" + testAddress, true},
+		{"eth1 bare", "/api/v1/validator/eth1/" + strings.TrimPrefix(testAddress, "0x"), true},
+		{"eth1 short", "/api/v1/validator/eth1/0x1234", false},
+		{"eth1 limit 200", "/api/v1/validator/eth1/" + testAddress + "?limit=200", true},
+		{"eth1 limit 201", "/api/v1/validator/eth1/" + testAddress + "?limit=201", false},
+
+		{"wc address", "/api/v1/validator/withdrawalCredentials/" + testAddress, true},
+		{"wc credentials", "/api/v1/validator/withdrawalCredentials/" + credentials, true},
+		{"wc 31 bytes", "/api/v1/validator/withdrawalCredentials/" + credentials[:64], false},
+		{"wc limit 0", "/api/v1/validator/withdrawalCredentials/" + testAddress + "?limit=0", false},
+		{"wc limit 201", "/api/v1/validator/withdrawalCredentials/" + testAddress + "?limit=201", false},
+		{"wc offset -1", "/api/v1/validator/withdrawalCredentials/" + testAddress + "?offset=-1", false},
+		{"wc limit and offset", "/api/v1/validator/withdrawalCredentials/" + testAddress + "?limit=100&offset=300", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := &recorder{Server: NewServer(nil)}
+			code, env := do(t, newHandler(t, rec), tt.path)
+			if tt.valid {
+				if code != http.StatusNotImplemented || rec.called == "" {
+					t.Errorf("valid request rejected: %d %s", code, env.Status)
+				}
+				return
+			}
+			if code != http.StatusBadRequest {
+				t.Errorf("status %d, want 400 (%s)", code, env.Status)
+			}
+			if rec.called != "" {
+				t.Errorf("invalid request reached %s", rec.called)
+			}
+			if !strings.HasPrefix(env.Status, "ERROR: ") || env.Data != nil {
+				t.Errorf("envelope %+v", env)
+			}
+			if strings.Contains(env.Status, "\n") || len(env.Status) > 200 {
+				t.Errorf("message is not one short line: %q", env.Status)
+			}
+		})
 	}
 }

@@ -1,0 +1,16 @@
+# Example launchpad-backend config. Pass it with --config, or set
+# LAUNCHPAD_CONFIG to its path.
+#
+# Every key is also a command-line flag (--beacon-url) and an environment
+# variable (LAUNCHPAD_BEACON_URL). Priority, highest first:
+# flag, environment variable, this file, built-in default.
+#
+# The values below are the defaults.
+
+# Shared by all subcommands.
+log-level: info # debug, info, warn or error
+
+# api
+listen: ":8080"
+beacon-url: http://localhost:5052
+state-timeout: 2m # timeout for fetching one beacon state

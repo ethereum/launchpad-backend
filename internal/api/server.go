@@ -4,10 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 
+	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/getkin/kin-openapi/openapi3filter"
 	"github.com/go-chi/chi/v5"
+	oapimiddleware "github.com/oapi-codegen/nethttp-middleware"
 
 	"launchpad-backend/internal/beacon"
 )
@@ -33,10 +38,35 @@ func NewServer(index IndexSource) *Server {
 	return &Server{index: index}
 }
 
-// NewHandler returns the HTTP handler for the API. Every response,
-// including routing and parameter errors, uses the {status, data} envelope.
-func NewHandler(s StrictServerInterface, log *slog.Logger) http.Handler {
+// NewHandler returns the HTTP handler for the API.
+//
+// Requests are validated against the embedded OpenAPI spec (patterns,
+// item limits, ranges) before they reach s. Every response, including
+// routing and validation errors, uses the {status, data} envelope.
+func NewHandler(s StrictServerInterface, log *slog.Logger) (http.Handler, error) {
+	spec, err := GetSwagger()
+	if err != nil {
+		return nil, fmt.Errorf("load embedded OpenAPI spec: %w", err)
+	}
+
 	r := chi.NewRouter()
+	r.Use(oapimiddleware.OapiRequestValidatorWithOptions(spec, &oapimiddleware.Options{
+		// The spec's servers are per-network public hostnames. Don't
+		// require the Host header to match one of them.
+		DoNotValidateServers: true,
+		ErrorHandlerWithOpts: func(_ context.Context, err error, w http.ResponseWriter, _ *http.Request, opts oapimiddleware.ErrorHandlerOpts) {
+			code := opts.StatusCode
+			if code == 0 {
+				code = http.StatusBadRequest
+			}
+			if opts.MatchedRoute == nil {
+				// Not an operation in the spec at all.
+				writeError(w, http.StatusNotFound, "not found")
+				return
+			}
+			writeError(w, code, validationMessage(err))
+		},
+	}))
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 	})
@@ -63,7 +93,7 @@ func NewHandler(s StrictServerInterface, log *slog.Logger) http.Handler {
 		ErrorHandlerFunc: func(w http.ResponseWriter, _ *http.Request, err error) {
 			writeError(w, http.StatusBadRequest, err.Error())
 		},
-	})
+	}), nil
 }
 
 func writeError(w http.ResponseWriter, code int, msg string) {
@@ -100,4 +130,31 @@ func (s *Server) GetValidatorsByDepositor(context.Context, GetValidatorsByDeposi
 // GetValidatorsByWithdrawalCredentials is a stub.
 func (s *Server) GetValidatorsByWithdrawalCredentials(context.Context, GetValidatorsByWithdrawalCredentialsRequestObject) (GetValidatorsByWithdrawalCredentialsResponseObject, error) {
 	return nil, ErrNotImplemented
+}
+
+// validationMessage turns a request validation error into a one-line
+// message naming the parameter and the rule it broke. kin-openapi's own
+// messages include the full schema and echo the input back.
+func validationMessage(err error) string {
+	var reqErr *openapi3filter.RequestError
+	if !errors.As(err, &reqErr) || reqErr.Parameter == nil {
+		msg, _, _ := strings.Cut(err.Error(), "\n")
+		return msg
+	}
+	reason := reqErr.Reason
+	var schemaErr *openapi3.SchemaError
+	if errors.As(err, &schemaErr) && schemaErr.Reason != "" {
+		reason = schemaErr.Reason
+	} else if reason == "" && reqErr.Err != nil {
+		reason, _, _ = strings.Cut(reqErr.Err.Error(), "\n")
+	}
+	// The JSON Schema 2020-12 validator formats reasons as
+	// "jsonschema validation failed with ...\n- at '<path>': <reason>".
+	if i := strings.LastIndex(reason, "\n- at "); i >= 0 {
+		if _, after, ok := strings.Cut(reason[i:], "': "); ok {
+			reason = after
+		}
+	}
+	reason, _, _ = strings.Cut(reason, "\n")
+	return fmt.Sprintf("invalid %s parameter %q: %s", reqErr.Parameter.In, reqErr.Parameter.Name, reason)
 }

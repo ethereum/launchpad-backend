@@ -1,0 +1,60 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"time"
+
+	eth2http "github.com/attestantio/go-eth2-client/http"
+	"github.com/rs/zerolog"
+	"golang.org/x/sync/errgroup"
+
+	"launchpad-backend/internal/api"
+	"launchpad-backend/internal/beacon"
+)
+
+func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
+	client, err := eth2http.New(ctx,
+		eth2http.WithAddress(cfg.BeaconURL),
+		eth2http.WithTimeout(cfg.StateTimeout),
+		eth2http.WithLogLevel(zerolog.WarnLevel),
+	)
+	if err != nil {
+		return fmt.Errorf("connect to beacon node: %w", err)
+	}
+	bc, ok := client.(beacon.Client)
+	if !ok {
+		return errors.New("beacon client does not support states and events")
+	}
+	indexer := beacon.NewIndexer(bc, cfg.StateTimeout, log.With("component", "beacon"))
+
+	handler, err := api.NewHandler(api.NewServer(indexer), log.With("component", "api"))
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	g, ctx := errgroup.WithContext(ctx)
+	g.Go(func() error { return indexer.Run(ctx) })
+	g.Go(func() error {
+		log.Info("listening", "addr", cfg.Listen)
+		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	})
+	g.Go(func() error {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutdownCtx)
+	})
+	return g.Wait()
+}
