@@ -314,14 +314,21 @@ reaches a recent execution head.
 **Answer.** A pubkey is **deposited** if it is in the snapshot's index
 (`validators`, `pending_deposits` or `builders`) or in the gap pubkeys. It is
 **absent** (omitted from a `200`) only if it is in none of them, the gap is
-valid, and the gap head's timestamp is within `max-gap-age` of the wall
-clock. Otherwise the endpoint returns **503**.
+valid, the gap head's timestamp is within `max-gap-age` of the wall
+clock, and the snapshot's index is not optimistic. Otherwise the endpoint
+returns **503**.
 
 - **Beacon lag no longer decides this endpoint's 503.** A trailing index only
   lengthens the gap. `max-index-lag` still applies to `/readyz`.
 - **`execution-url` should be the execution node paired with the
   `beacon-url` node,** so both follow the same chain. A mismatch shows up as
   an invalid gap (503), never as a wrong answer.
+- **Optimistic heads count as not fresh.** The state response's
+  `execution_optimistic` flag means the beacon node has not verified the
+  execution payloads behind that state. Record the flag in each `*Index`.
+  Publish the index anyway, so the other endpoints keep serving, but the
+  deposits endpoint and `/readyz` return 503 while it is set: they must not
+  rely on a branch the execution layer may still reject.
 - **Not covered:** transactions still in the mempool. No service can see
   them, and the spec says so.
 
@@ -333,6 +340,7 @@ clock. Otherwise the endpoint returns **503**.
 - a reorg inside the gap (the walk follows the new branch)
 - H not reachable within the cap (503)
 - a stale execution head (503)
+- an optimistic index (503, while the other endpoints keep serving)
 - a confirmed-unknown key (`200` with `data: []`)
 - a head change during an index fetch (the gap still pairs with its own index)
 
@@ -399,6 +407,22 @@ this index. It is served from the beacon state (see
    default 12). On every iteration, compare the cursor's stored block hash
    with the canonical hash at that height. If they differ, delete rows above
    `cursor − rewind` (e.g. 64 blocks) and resume from there.
+5. **Check each range's branch before committing it.** A range is read with
+   several RPC calls (`eth_getLogs` by block number, sender lookups,
+   headers), and a reorg between them could pair logs from an orphaned
+   branch with a canonical cursor. So, for each range:
+   - Fetch the range's last header before `eth_getLogs` and again after all
+     the range's other calls. The hash must not change.
+   - The range's first block's `parentHash` must equal the cursor's stored
+     hash, so the range continues the chain the cursor is on. If not, treat
+     it as a reorg below the cursor (step 4).
+   - Every log's `blockHash` must equal the canonical hash at its height.
+     Fetch the header of each block that has deposits (few per range) and
+     compare.
+
+   On any mismatch, discard the range without writing and retry it. The
+   cursor then always names a block whose deposits were all read from that
+   block's own chain.
 
 ### Schema
 
@@ -623,7 +647,7 @@ beside the API:
 | Endpoint | Returns 200 when | Use |
 |---|---|---|
 | `GET /healthz` | the process is running | liveness checks: restart only if this fails |
-| `GET /readyz` | a beacon index has been built and is not stale (the same slot-lag threshold as the deposits endpoint) | readiness checks: load balancers and rolling deploys route only to ready replicas |
+| `GET /readyz` | a beacon index has been built, is within `max-index-lag` slots of the wall clock, and is not optimistic | readiness checks: load balancers and rolling deploys route only to ready replicas |
 
 - **`/readyz` returns 503 otherwise,** with a short JSON body saying why
   (e.g. no index yet, index N slots behind). `/healthz` has no failure case:
