@@ -191,19 +191,24 @@ paths:
       summary: Which of the given pubkeys have been deposited
       description: |
         Used to detect double deposits before a deposit file is submitted.
-        Returns one item for each given pubkey that has been deposited, meaning
-        it is in the head beacon state's validator registry or in its
-        `pending_deposits` queue. Since Electra, a deposit enters
-        `pending_deposits` in the block that includes its transaction.
-        Pubkeys that are in neither are omitted.
+        Returns one item for each given pubkey that has been deposited in any
+        canonical execution block up to a recent execution head. A pubkey is
+        deposited if it is in the beacon state's validator registry, its
+        `pending_deposits` queue or its builder registry, or in a deposit log
+        from an execution block that the beacon state does not cover yet.
+        (Under Gloas, a payload's deposits reach the beacon state only with
+        the next beacon block.) Pubkeys found nowhere are omitted.
+
+        Deposits whose transactions are not yet in a block are not visible.
 
         Unlike beaconcha.in, this returns one item per pubkey rather than one
         per deposit, and only `publickey`. The frontend reads only
         `publickey`. It treats anything but `200` with `status: "OK"` and a
         non-null `data` as "check unavailable".
 
-        Returns 503 if the beacon state is missing or more than a few slots
-        old, so a stale state can never report a deposited key as new.
+        Returns 503 unless every execution block up to a recent execution
+        head has been checked, so missing or stale data can never report a
+        deposited key as new.
       parameters:
         - name: pubkey
           in: path

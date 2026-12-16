@@ -49,11 +49,13 @@ Go 1.26 is required. With `GOTOOLCHAIN=auto` (the default), Go downloads it.
   index is built.** Load `Indexer.Current()` once per request and use that one
   `*Index` throughout.
 - **The double-deposit check (`validator/{pubkeys}/deposits`) must return
-  503 when the beacon index is missing or stale.** It is served from the beacon
-  state (`validators` plus `pending_deposits`), not Postgres. A stale index
-  could tell a user a key was never deposited, and they could deposit it
-  twice. `validator/eth1/{address}` returns 503 while the deposit cursor is
-  behind.
+  503 unless it has checked every execution block up to a recent execution
+  head.** It is served from the beacon state (`validators`,
+  `pending_deposits`, `builders`) plus the deposit logs of the execution
+  blocks the state doesn't cover yet (the deposit gap in DESIGN.md), never
+  from Postgres. Missing or stale data could tell a user a key was never
+  deposited, and they could deposit it twice. `validator/eth1/{address}`
+  returns 503 while the deposit cursor is behind.
 - **CI must pass:** golangci-lint, `go test -race`, generated code matching
   the spec, `go mod tidy`, and the spec lint. Run `golangci-lint run` and the
   tests before pushing. Don't silence a linter without a comment explaining

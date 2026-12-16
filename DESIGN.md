@@ -63,7 +63,8 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | Configuration (flags, env, YAML) | Done. |
 | Beacon state follower (fetch on head, coalesce, RCU swap) | Done. Building the index from a state is a stub. |
 | Beacon index contents and status computation | Not started. |
-| Beacon-backed handlers (5 endpoints) | Not started. |
+| Beacon-backed handlers (4 endpoints) | Not started. |
+| Deposit gap and the double-deposit check | Designed, not started. |
 | Deposit indexer and Postgres | Not started. The subcommand exists and exits with an error. |
 | Deposit signature verification | Not started. |
 | Deposit-backed handler (`validator/eth1/{address}`) | Not started. |
@@ -82,6 +83,8 @@ One binary, `launchpad-backend`, with two subcommands:
             ◀─GET state─┘                                                   ▼         │
                       │                                   atomic.Pointer[beacon.Index] │
                       │                                                   │           │
+ execution node ─poll head, logs by hash─▶ deposit gap (atomic.Pointer) ◀─┤           │
+                      │                                                   │           │
  browser ──HTTP──────▶ chi router ─▶ spec validation ─▶ api.Server handlers ┤           │
                       │                                                   ▼           │
                       └──────────────────────────────────────── Postgres (read) ──────┘
@@ -90,7 +93,9 @@ One binary, `launchpad-backend`, with two subcommands:
 ```
 
 - **`api`** serves HTTP. It follows the beacon node itself and holds the
-  beacon-derived index in memory. It reads Postgres only for
+  beacon-derived index in memory. It also follows the execution head for the
+  [deposit gap](#deposit-gap-the-double-deposit-check), which the
+  double-deposit check needs. It reads Postgres only for
   `validator/eth1/{address}`.
 - **`deposit-indexer`** follows the execution node and writes deposit
   contract logs to Postgres. It never talks to the beacon node.
@@ -110,7 +115,7 @@ Each decision has its reason. Raise a question before changing one.
 | Unknown keys and addresses give `200` with `data: []`, never `404` | Top Up treats an empty array as "deposited but not on the beacon chain yet". |
 | Pass beacon-API validator statuses through (`active_ongoing`, `exited_slashed`, …) | beaconcha.in's `active_online`/`active_offline` need attestation-liveness tracking, which we don't do. The frontend handles both sets, apart from the Top Up bug fixed in the PR above. |
 | Postgres holds **only** the deposit-log index (sender → pubkeys) | That is the only data a beacon node can't serve: the transaction sender is not in consensus state. Everything else can be rebuilt from the beacon node at any time. |
-| The double-deposit check (`validator/{pubkeys}/deposits`) is served from the beacon state: a pubkey is deposited if it is in `validators` or `pending_deposits` | Since Electra (EIP-6110), a deposit reaches `pending_deposits` in the same block as its transaction, so the beacon state is fresher than our deposit index (which stays `confirmations` blocks behind) and needs no Postgres. Electra is live on Mainnet (May 2025) and Hoodi launched with it. |
+| The double-deposit check (`validator/{pubkeys}/deposits`) is served from the beacon state **plus the deposit logs of the execution blocks the state doesn't cover yet** (the [deposit gap](#deposit-gap-the-double-deposit-check)), never from Postgres | The beacon state alone can miss a deposit even at head: under Gloas, a payload's execution requests are applied only by the next beacon block, so a deposit in the newest payload is in no state yet (reported against Hoodi, which runs Gloas). The gap logs close that window, walked by block hash so they are reorg-safe. The Postgres deposit index can't fill it, because it stays `confirmations` blocks behind. This replaces an earlier decision to use the beacon state alone. |
 | Store only each sender's **first** deposit of each pubkey, with a single-row `deposit_cursor` for freshness | The only reader is `validator/eth1/{address}`, which lists a sender's pubkeys in first-deposit order and reports the first deposit's `valid_signature`. Later deposits of the same key (top-ups) are never read. A unique (sender, pubkey) key keeps the first one, and a by-sender page is a single index-only scan even for senders with 100k+ deposits. Freshness is one primary-key lookup, because deposit rows alone can't show how far indexing has got. See [Schema](#schema). |
 | `valid_signature` is whether the sender's first deposit of the key had a valid signature | The field is required by the spec, though the frontend doesn't read it. Taking it from the first deposit keeps the query to one index scan. It only differs from "any deposit verified" when a first deposit was invalid and a later one valid, which is rare. |
 | Migrations in this repo, embedded, applied at startup when the database is behind | No separate deploy step, and the binary always runs against the schema it expects. An advisory lock serialises concurrent starts. A database newer than the binary is refused. |
@@ -198,6 +203,18 @@ Lookups:
   (Electra and later), for the double-deposit check. Together with the
   `pubkey → validator index` map, it answers "has this key been deposited?"
   A pubkey can appear in both, e.g. a top-up for an existing validator.
+- **builder pubkeys (Gloas):** the set of pubkeys in `state.builders`.
+  Builder deposits (withdrawal credentials with prefix `0xB0`) skip
+  `pending_deposits` and go straight into the builder registry, so the
+  double-deposit check must look there too.
+- **coverage hash:** the execution block hash up to which the state has
+  applied all execution requests, the starting point of the
+  [deposit gap](#deposit-gap-the-double-deposit-check). Electra and Fulu:
+  `latest_execution_payload_header.block_hash` (a payload's requests are
+  applied in its own block). Gloas: `latest_block_hash`, the last payload
+  whose requests a later block applied. It is *not*
+  `latest_execution_payload_bid.block_hash`: that is the current block's
+  payload, whose requests are not applied yet.
 
 Aggregates for the landing page:
 
@@ -228,9 +245,104 @@ validators against a beacon node's `/eth/v1/beacon/states/head/validators`.
 
 **Memory:** a Mainnet state is a few hundred MB of SSZ. During a swap the old
 index (still being read) and the new one coexist. The estimate is a peak of
-1–2 GB, not yet measured. Measure heap and build time against a Mainnet node
-before tuning anything. Build the new index in one pass and preallocate the
-slices and maps (the validator count is known).
+1–2 GB. Build the new index in one pass and preallocate the slices and maps
+(the validator count is known).
+
+**Measured** (December 2026, Mainnet, Fulu, slot 15886134, 2,423,743
+validators, 2 cores):
+
+| Step | Time |
+|---|---|
+| Fetch the head state as SSZ from a node on the LAN (341 MB) | 4.5 s (1.2 s to first byte) |
+| Decode the SSZ (`fulu.BeaconState.UnmarshalSSZ`) | 0.3 s (0.7 s cold) |
+| Build the `pubkey → validator index` map | 0.45–0.58 s |
+
+Heap with the raw bytes, the decoded state and the map was about 1 GB. A head
+event to a published index takes about 5.5 s, so near the node the index
+trails the head by at most one slot. Fetch the state as SSZ: JSON is several
+times larger and much slower to encode and parse.
+
+**Each index builds its own pubkey map.** Reusing the previous index's map
+(the registry only grows and pubkeys never change) was considered and
+rejected: published indexes are immutable, so it needs a shared base plus
+per-index deltas, and a reorg check before reuse. Half a second per head is
+not worth that complexity.
+
+### Deposit gap (the double-deposit check)
+
+**Problem.** A beacon state can miss a deposit even at head.
+
+- **Under Gloas,** block N's payload has its execution requests applied by
+  block N+1, and only if block N+1 builds on that payload (the parent is
+  "full"). If slot N+1 is missed, the next block applies them. Payload
+  envelopes do not change the beacon state, and there is no post-payload
+  state root.
+- **Reproduced on Hoodi:** the deposit in execution block 4226230 (slot
+  4603006's payload) is absent from state 4603006 and present in
+  `pending_deposits` at 4603007.
+- **Every index also trails head** by the time it takes to fetch and build it
+  (about one slot near the node; see [Measured](#what-to-build-the-index-contents)).
+
+**Fix.** Check the deposit logs of the execution blocks the indexed state
+does not cover yet, the **gap**, and report a key absent only when the gap
+reaches a recent execution head.
+
+1. **Coverage.** Each index records its coverage hash H (see the lookups
+   above).
+2. **Walk the gap by hash.** Start at the execution node's latest block and
+   follow `parentHash` back until reaching H. For each block in the walk,
+   fetch the deposit contract's logs with `eth_getLogs` filtered by
+   `blockHash` and the contract address, and decode the pubkeys (the same
+   decoding as [the deposit indexer](#source)). Walking by hash makes the gap
+   reorg-safe: every block in it is an ancestor of the head it was built
+   from. Fetch headers as raw JSON, as the deposit indexer does.
+3. **Cap the walk** at `max-gap-blocks`. If the walk doesn't reach H within
+   the cap, H is not an ancestor of the execution head: a reorg, or the
+   execution and beacon nodes disagree, or the execution node is behind. The
+   gap is then invalid until the next refresh.
+4. **Refresh** on every new index and by polling the execution head every
+   `execution-poll`. Under Gloas, a payload arrives partway through a slot
+   with no beacon `head` event, so polling is what picks it up. Cache logs
+   per block hash, so a refresh fetches only new blocks. The walk is
+   normally one or two blocks.
+5. **Publish atomically.** A gap snapshot holds the `*Index` it was built
+   for, the head's hash, number and timestamp, and the set of gap pubkeys.
+   Swap it in with `atomic.Pointer`, like the index. The deposits handler
+   loads the snapshot once and uses its index, so the state and the gap
+   always belong together.
+
+**Answer.** A pubkey is **deposited** if it is in the snapshot's index
+(`validators`, `pending_deposits` or `builders`) or in the gap pubkeys. It is
+**absent** (omitted from a `200`) only if it is in none of them, the gap is
+valid, the gap head's timestamp is within `max-gap-age` of the wall
+clock, and the snapshot's index is not optimistic. Otherwise the endpoint
+returns **503**.
+
+- **Beacon lag no longer decides this endpoint's 503.** A trailing index only
+  lengthens the gap. `max-index-lag` still applies to `/readyz`.
+- **`execution-url` should be the execution node paired with the
+  `beacon-url` node,** so both follow the same chain. A mismatch shows up as
+  an invalid gap (503), never as a wrong answer.
+- **Optimistic heads count as not fresh.** The state response's
+  `execution_optimistic` flag means the beacon node has not verified the
+  execution payloads behind that state. Record the flag in each `*Index`.
+  Publish the index anyway, so the other endpoints keep serving, but the
+  deposits endpoint and `/readyz` return 503 while it is set: they must not
+  rely on a branch the execution layer may still reject.
+- **Not covered:** transactions still in the mempool. No service can see
+  them, and the spec says so.
+
+**Tests.** Use a fake execution node and fake indexes:
+
+- the Hoodi case (a deposit in the uncovered payload is found)
+- a missed slot (a gap of two or more blocks)
+- an empty Gloas parent (H unchanged while the execution head advances)
+- a reorg inside the gap (the walk follows the new branch)
+- H not reachable within the cap (503)
+- a stale execution head (503)
+- an optimistic index (503, while the other endpoints keep serving)
+- a confirmed-unknown key (`200` with `data: []`)
+- a head change during an index fetch (the gap still pairs with its own index)
 
 ## Deposit indexer (deposit-indexer mode)
 
@@ -295,6 +407,22 @@ this index. It is served from the beacon state (see
    default 12). On every iteration, compare the cursor's stored block hash
    with the canonical hash at that height. If they differ, delete rows above
    `cursor − rewind` (e.g. 64 blocks) and resume from there.
+5. **Check each range's branch before committing it.** A range is read with
+   several RPC calls (`eth_getLogs` by block number, sender lookups,
+   headers), and a reorg between them could pair logs from an orphaned
+   branch with a canonical cursor. So, for each range:
+   - Fetch the range's last header before `eth_getLogs` and again after all
+     the range's other calls. The hash must not change.
+   - The range's first block's `parentHash` must equal the cursor's stored
+     hash, so the range continues the chain the cursor is on. If not, treat
+     it as a reorg below the cursor (step 4).
+   - Every log's `blockHash` must equal the canonical hash at its height.
+     Fetch the header of each block that has deposits (few per range) and
+     compare.
+
+   On any mismatch, discard the range without writing and retry it. The
+   cursor then always names a block whose deposits were all read from that
+   block's own chain.
 
 ### Schema
 
@@ -481,12 +609,11 @@ error response, which is safe in both cases.
 
 - **The double-deposit check must never report "not deposited" because our
   data is behind.** A false negative can lead a user to deposit the same key
-  twice. `validator/{pubkeys}/deposits` is served from the beacon index, so it
-  must return **503** when there is no index yet, or when the indexed state's
-  slot is more than a configurable number of slots behind the wall-clock slot
-  (e.g. 4). Compute the wall-clock slot as
-  `(now − genesis_time) / SECONDS_PER_SLOT`. This is the most important 503
-  in the service.
+  twice. `validator/{pubkeys}/deposits` is served from the beacon index plus
+  the [deposit gap](#deposit-gap-the-double-deposit-check), so it must return
+  **503** when there is no index yet, when the gap is invalid (its walk did
+  not reach the index's coverage hash), or when the gap's execution head is
+  older than `max-gap-age`. This is the most important 503 in the service.
 - **`validator/eth1/{address}` must not silently drop recent deposits.** It
   returns **503** when the deposit cursor's block timestamp is older than a
   configurable maximum lag (e.g. 10 minutes). That includes the whole
@@ -500,16 +627,17 @@ error response, which is safe in both cases.
 | `GET /api/v1/ethstore/latest` | beacon index | `effective_balances_sum_wei = active effective balance sum (gwei) × 1e9`, as a float64. `apr` from the formula above, with total ETH staked = that sum in ETH. `day = floor((now − genesis_time) / 86400)`. |
 | `GET /api/v1/validator/{indexOrPubkey}` | beacon index | Up to 100 indices and pubkeys, mixed. Dedupe, omit unknown, sort by index. Include `name: ""` and `lastattestationslot: 0`. Clamp epochs to `9223372036854775807`. |
 | `GET /api/v1/validator/withdrawalCredentials/{x}` | beacon index | 20 bytes: address bucket. 32 bytes: exact credentials. Sorted by index, then `offset`/`limit`. Returns `{publickey, validatorindex}`. |
-| `GET /api/v1/validator/{pubkeys}/deposits` | beacon index | One `{publickey}` item per requested pubkey that is a validator or in `pending_deposits`, in request order, deduplicated. Pubkeys found in neither are omitted. `publickey` must be `0x`-prefixed: the frontend strips the first two characters before comparing. Apply the beacon staleness 503 (see [Safety: freshness](#safety-freshness)). |
+| `GET /api/v1/validator/{pubkeys}/deposits` | beacon index + deposit gap | One `{publickey}` item per requested pubkey that is a validator, in `pending_deposits`, a builder, or in the gap logs, in request order, deduplicated. Pubkeys found nowhere are omitted. `publickey` must be `0x`-prefixed: the frontend strips the first two characters before comparing. Apply the gap 503 (see [Deposit gap](#deposit-gap-the-double-deposit-check)). |
 | `GET /api/v1/validator/eth1/{address}` | Postgres + beacon index | One row per distinct pubkey the address deposited for, ordered by first deposit, paginated. See [Serving `validator/eth1/{address}`](#serving-validatoreth1address) for the query and steps. |
 
 **Every endpoint that reads the beacon index returns `503` while
 `Indexer.Current()` is `nil`.** That is all six, including
 `validator/eth1/{address}`, which reads it for `validatorindex`. A handler
 loads the index once and uses that one `*Index` for the whole request. The
-deposits endpoint must also return it when the index is stale
-(see [Safety: freshness](#safety-freshness)). Applying the same staleness
-rule to the other beacon-backed endpoints is reasonable but not required.
+deposits endpoint loads the gap snapshot instead and uses the index inside it,
+and returns 503 under the gap rules (see [Safety: freshness](#safety-freshness)).
+Applying an index staleness rule (`max-index-lag`) to the other
+beacon-backed endpoints is reasonable but not required.
 
 ### Health and readiness
 
@@ -519,7 +647,7 @@ beside the API:
 | Endpoint | Returns 200 when | Use |
 |---|---|---|
 | `GET /healthz` | the process is running | liveness checks: restart only if this fails |
-| `GET /readyz` | a beacon index has been built and is not stale (the same slot-lag threshold as the deposits endpoint) | readiness checks: load balancers and rolling deploys route only to ready replicas |
+| `GET /readyz` | a beacon index has been built, is within `max-index-lag` slots of the wall clock, and is not optimistic | readiness checks: load balancers and rolling deploys route only to ready replicas |
 
 - **`/readyz` returns 503 otherwise,** with a short JSON body saying why
   (e.g. no index yet, index N slots behind). `/healthz` has no failure case:
@@ -563,6 +691,9 @@ users looked up which wallets. Requests that match no operation use
 | `launchpad_beacon_state_fetch_failures_total` | counter | | Failed state fetches or builds (the previous index stays in place). |
 | `launchpad_beacon_index_validators` | gauge | | Validators in the current index. |
 | `launchpad_deposit_index_age_seconds` | gauge, computed at scrape time | | Now minus the deposit cursor's block timestamp, as `api` sees it. This is the value its 503 rule uses. |
+| `launchpad_deposit_gap_valid` | gauge | | 1 when the deposit gap reaches the index's coverage hash, otherwise 0. |
+| `launchpad_deposit_gap_blocks` | gauge | | Execution blocks in the current deposit gap. |
+| `launchpad_execution_head_age_seconds` | gauge, computed at scrape time | | Now minus the gap head's timestamp. This is the value the deposits endpoint's 503 rule uses. |
 
 ### deposit-indexer
 
@@ -609,10 +740,13 @@ with the work that needs them.
 | `listen` | api | `:8080` | **Existing.** |
 | `beacon-url` | api | `http://localhost:5052` | **Existing.** |
 | `state-timeout` | api | `2m` | **Existing.** |
-| `max-index-lag` | api | `4` | Slots the beacon index may trail the wall clock before the deposits endpoint and `/readyz` return 503. |
+| `max-index-lag` | api | `4` | Slots the beacon index may trail the wall clock before `/readyz` returns 503. Set it from measurements near the production node. |
+| `max-gap-age` | api | `36s` | How old the deposit gap's execution head may be before the deposits endpoint returns 503. Three slots, so one or two missed slots don't trip it. |
+| `max-gap-blocks` | api | `64` | Most execution blocks the deposit gap walk follows before it gives up and marks the gap invalid. |
+| `execution-poll` | api | `2s` | How often `api` polls the execution head to refresh the deposit gap. |
 | `max-deposit-lag` | api | `10m` | How old the deposit cursor's block may be before `eth1/{address}` returns 503. |
 | `cors-origins` | api | `*` | Allowed origins. The data is public, so `*` is the default. |
-| `execution-url` | deposit-indexer | — (required) | Execution node JSON-RPC URL (HTTP or WebSocket). |
+| `execution-url` | both | — (required) | Execution node JSON-RPC URL (HTTP or WebSocket). For `api`, it feeds the deposit gap and should be the execution node paired with `beacon-url`. |
 | `confirmations` | deposit-indexer | `12` | Blocks to stay behind head. |
 | `rewind` | deposit-indexer | `64` | Blocks to delete and re-index after a detected reorg. |
 | `log-range` | deposit-indexer | `2000` | Blocks per `eth_getLogs` call (halved on error). |
@@ -714,11 +848,16 @@ Suggested order, one commit (or PR) each:
    finds in the existing code. Do this first, so every later change is
    checked.
 1. **Index contents.** Fill in `BuildIndex`: per-validator fields, lookups
-   (including pending deposit pubkeys), aggregates and the status table. Write a table-driven status test.
+   (including pending deposit and builder pubkeys, and the coverage hash),
+   aggregates and the status table. Write a table-driven status test.
    Measure memory and build time against a Mainnet beacon node.
 2. **Beacon-backed handlers.** `epoch/latest`, `ethstore/latest` (APR),
-   `validator/{ids}`, `withdrawalCredentials` and `validator/{pubkeys}/deposits`
-   (with the staleness 503), with 503 before the first index.
+   `validator/{ids}` and `withdrawalCredentials`, with 503 before the first
+   index.
+2a. **Deposit gap and the deposits endpoint.** `execution-url` for `api`, the
+   gap walk and refresh, and `validator/{pubkeys}/deposits` with the gap 503
+   (see [Deposit gap](#deposit-gap-the-double-deposit-check)). Include the
+   tests listed there, and a check against the Hoodi case.
 3. **Postgres and migrations.** Add `internal/store`, `database-url`, `network`, the
    `0001_deposits.sql` migration, and apply-on-startup under an advisory lock
    (see [Migrations](#migrations)). Test against a real Postgres, e.g. in
@@ -754,8 +893,9 @@ Suggested order, one commit (or PR) each:
   both modes. Should typos be caught somehow?
 - **Rate limiting.** In-process, or at the reverse proxy?
 - **Beacon index staleness threshold.** How many slots behind the wall clock
-  before the deposits endpoint returns 503? Suggested default: 4 (48 s). A
-  missed proposal makes head lag by a slot legitimately.
+  before `/readyz` returns 503? Suggested default: 4 (48 s), to be set from
+  measurements near the production node. A missed proposal makes head lag by
+  a slot legitimately. (The deposits endpoint uses the gap rules instead.)
 - **Top Up status labels.** The status label in the Top Up table shows blank
   for `withdrawal_possible`/`withdrawal_done`. That is a frontend cosmetic
   issue, deliberately out of our scope.
