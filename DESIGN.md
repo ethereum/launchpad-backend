@@ -1,0 +1,613 @@
+# launchpad-backend design
+
+A Go service that replaces the Staking Launchpad's dependency on the
+beaconcha.in API. It serves the six beaconcha.in v1 endpoints the Launchpad
+calls, with the same paths, response envelope and field names, so the
+frontend only has to change its base URL. One deployment per network
+(Mainnet, Hoodi).
+
+Read this before contributing. It records what is built, what was decided
+and why, and what is left to do.
+
+## Contents
+
+1. [Background](#background)
+2. [Status](#status)
+3. [Architecture](#architecture)
+4. [Decisions](#decisions)
+5. [API contract](#api-contract)
+6. [Beacon index (api mode)](#beacon-index-api-mode)
+7. [Deposit indexer (deposit-indexer mode)](#deposit-indexer-deposit-indexer-mode)
+8. [Endpoint implementation notes](#endpoint-implementation-notes)
+9. [Configuration](#configuration)
+10. [Repository layout and workflow](#repository-layout-and-workflow)
+11. [Remaining work](#remaining-work)
+12. [Open questions](#open-questions)
+
+## Background
+
+The Launchpad (`github.com/ethereum/staking-launchpad`) uses beaconcha.in for
+landing-page statistics, validator lookups on the Actions and Top Up pages,
+the withdrawal-credential checker, and the double-deposit check when a
+deposit file is uploaded. beaconcha.in now wants payment, so we are replacing
+it with this service.
+
+[`docs/beaconchain-audit.md`](docs/beaconchain-audit.md) records every
+beaconcha.in call the frontend makes, which response fields it reads (with
+units), and how it detects errors. **It is the source of truth for
+compatibility.** When in doubt about a field or behaviour, check how the
+frontend consumes it there.
+
+Two frontend pull requests, on the `jshufro` fork, target `dev` in
+`ethereum/staking-launchpad`:
+
+- `fix/topup-ineligible-beacon-statuses`: Top Up treats exited validators as
+  ineligible when they are reported with beacon-API statuses (`exited_*`,
+  `withdrawal_*`). Needed because we pass beacon-API statuses through.
+- `feat/launchpad-api-url`: adds `REACT_APP_LAUNCHPAD_API_URL`. When it is
+  set, API calls go straight to our service on any network, bypassing the
+  Netlify proxy. Explorer links keep pointing at beaconcha.in. With it unset,
+  nothing changes.
+
+## Status
+
+| Area | State |
+|---|---|
+| OpenAPI spec (`openapi.yaml`) | Done. Lints clean with Redocly. |
+| HTTP server, routing, request validation | Done. All six handlers are stubs returning 501. |
+| Configuration (flags, env, YAML) | Done. |
+| Beacon state follower (fetch on head, coalesce, RCU swap) | Done. Building the index from a state is a stub. |
+| Beacon index contents and status computation | Not started. |
+| Beacon-backed handlers (5 endpoints) | Not started. |
+| Deposit indexer and Postgres | Not started. The subcommand exists and exits with an error. |
+| Deposit signature verification | Not started. |
+| Deposit-backed handler (`validator/eth1/{address}`) | Not started. |
+| CORS, health checks, metrics, Dockerfile | Not started. |
+| Tested against a real beacon or execution node | No. |
+
+## Architecture
+
+One binary, `launchpad-backend`, with two subcommands:
+
+```
+                      ┌──────────────────────────── api ─────────────────────────────┐
+ beacon node ─SSE head─▶ beacon.Indexer ── fetch SSZ state ──▶ BuildIndex ──┐         │
+            ◀─GET state─┘                                                   ▼         │
+                      │                                   atomic.Pointer[beacon.Index] │
+                      │                                                   │           │
+ browser ──HTTP──────▶ chi router ─▶ spec validation ─▶ api.Server handlers ┤           │
+                      │                                                   ▼           │
+                      └──────────────────────────────────────── Postgres (read) ──────┘
+                                                                     ▲
+ execution node ──eth_getLogs, tx lookups──▶ deposit-indexer ──write─┘
+```
+
+- **`api`** serves HTTP. It follows the beacon node itself and holds the
+  beacon-derived index in memory. It reads Postgres only for
+  `validator/eth1/{address}`.
+- **`deposit-indexer`** follows the execution node and writes deposit
+  contract logs to Postgres. It never talks to the beacon node.
+
+Several `api` replicas can run against one Postgres. Each replica fetches
+beacon states on its own, so N replicas put N times the state-fetch load on
+the beacon node(s).
+
+## Decisions
+
+Each decision has its reason. Raise a question before changing one.
+
+| Decision | Reason |
+|---|---|
+| Match beaconcha.in's API exactly (paths, `{status, data}` envelope, field names) | The frontend then only needs its base URL changed. A cleaner API would mean edits in about six frontend files. |
+| Always return arrays for list endpoints, even for one result | beaconcha.in returns a bare object for a single result. Every frontend caller accepts an array. |
+| Unknown keys and addresses give `200` with `data: []`, never `404` | Top Up treats an empty array as "deposited but not on the beacon chain yet". |
+| Pass beacon-API validator statuses through (`active_ongoing`, `exited_slashed`, …) | beaconcha.in's `active_online`/`active_offline` need attestation-liveness tracking, which we don't do. The frontend handles both sets, apart from the Top Up bug fixed in the PR above. |
+| Postgres holds **only** the deposit-log index (sender → pubkeys) | That is the only data a beacon node can't serve: the transaction sender is not in consensus state. Everything else can be rebuilt from the beacon node at any time. |
+| The double-deposit check (`validator/{pubkeys}/deposits`) is served from the beacon state: a pubkey is deposited if it is in `validators` or `pending_deposits` | Since Electra (EIP-6110), a deposit reaches `pending_deposits` in the same block as its transaction, so the beacon state is fresher than our deposit index (which stays `confirmations` blocks behind) and needs no Postgres. Electra is live on Mainnet (May 2025) and Hoodi launched with it. |
+| Store only each sender's **first** deposit of each pubkey, with a single-row `deposit_cursor` for freshness | The only reader is `validator/eth1/{address}`, which lists a sender's pubkeys in first-deposit order and reports the first deposit's `valid_signature`. Later deposits of the same key (top-ups) are never read. A unique (sender, pubkey) key keeps the first one, and a by-sender page is a single index-only scan even for senders with 100k+ deposits. Freshness is one primary-key lookup, because deposit rows alone can't show how far indexing has got. See [Schema](#schema). |
+| `valid_signature` is whether the sender's first deposit of the key had a valid signature | The field is required by the spec, though the frontend doesn't read it. Taking it from the first deposit keeps the query to one index scan. It only differs from "any deposit verified" when a first deposit was invalid and a later one valid, which is rare. |
+| Migrations in this repo, embedded, applied at startup when the database is behind | No separate deploy step, and the binary always runs against the schema it expects. An advisory lock serialises concurrent starts. A database newer than the binary is refused. |
+| Beacon data is an in-memory index, rebuilt from scratch on **every head** and swapped in with RCU | Freshness: exits, consolidations, compounding upgrades and slashings change state mid-epoch. With once-per-epoch updates, the Actions page would show them up to about 6.4 minutes late and users could pay to submit the same request twice. Rebuilding whole avoids incremental-update bugs, and RCU needs no locks: readers keep the `*Index` they loaded. |
+| Fetch states as SSZ, not JSON | Mainnet JSON for about 2M validators is far larger and slower to decode. |
+| Coalesce head events while a fetch is in flight | A fetch can take longer than a slot. Afterwards we index only the newest head, never a backlog. |
+| `api` listens immediately and reports readiness on `/readyz`, rather than opening its port only after the first index load | A replica that refuses connections looks the same as a dead one, so a liveness check could kill it mid-load, and it would have no health endpoint while stuck. With `/readyz`, load balancers and rolling deploys still send no traffic until the index is ready. API endpoints also return 503 until then, as a safety net. |
+| Deposit indexing reads our own execution node | ethPandaOps Xatu was evaluated. It has no ready-made sender-to-deposit table, its public Parquet files lag 1–3 days and can't be filtered server-side, and it would be another third-party dependency. We need our own execution node for live data anyway. |
+| oapi-codegen v2.9 with a chi server and strict interface | Typed handlers and response types from the spec, so spec drift fails the build. chi, because Go's `net/http` mux rejects beaconcha.in's overlapping paths. v2.9 supports OpenAPI 3.1 and needs Go 1.26. |
+| Request validation by middleware against the embedded spec | Patterns, `maxItems` and ranges live only in `openapi.yaml`. Handlers can assume their inputs are well-formed. |
+| cobra and Viper for configuration | One definition per setting gives a flag, an env var and a YAML key. |
+| APR formula: `APR = (64 × 82181.25) / sqrt(total_ETH_staked × 1e9)` | The formula ethereum.org uses. 64 is `BASE_REWARD_FACTOR`, and 82181.25 is epochs per year (365.25 days ÷ 384 s). It gives about 2.85% at 34M ETH. |
+
+## API contract
+
+[`openapi.yaml`](openapi.yaml) (OpenAPI 3.1) is the contract. The
+conventions in its `info.description` apply everywhere. In brief:
+
+- Every response, success or error, is JSON. Success is
+  `{"status":"OK","data":…}`. An error is `{"status":"ERROR: <message>","data":null}`.
+- Pubkeys, addresses and credentials are accepted with or without `0x`, in
+  any case. They are always returned `0x`-prefixed and lowercase.
+- Balances are in gwei, as JSON integers. Total stake is in wei, as a JSON
+  number. APR is a fraction.
+- `FAR_FUTURE_EPOCH` (2^64−1 in consensus) is serialized as
+  `9223372036854775807`, as beaconcha.in does.
+- Batch endpoints take at most 100 items. List endpoints take
+  `limit` (1–200, default 100) and `offset`.
+- `503` means data is unavailable or too stale to serve safely (see below).
+  `501` is returned by stub handlers only.
+
+**Spec-first workflow:** to change the API, edit `openapi.yaml`, run
+`go generate ./internal/api`, and fix whatever no longer compiles. Never edit
+`internal/api/api.gen.go` by hand. Keep the spec lint-clean:
+`npx @redocly/cli lint openapi.yaml`.
+
+## Beacon index (api mode)
+
+### What exists
+
+`internal/beacon`:
+
+- `Indexer.Run` subscribes to `head` SSE events, then indexes the current
+  head state once at startup.
+- Each head event stores the event and sends a non-blocking wake-up on a
+  channel with capacity 1. The worker fetches the state by the event's state
+  root.
+  - Heads that arrive during a fetch are coalesced.
+  - A root that is already indexed is skipped.
+  - `"head"` is fetched by name only at startup.
+- A new `*Index` is published with `atomic.Pointer.Store`. A failed fetch or
+  build is logged and leaves the previous index in place.
+- `Indexer.Current()` returns the latest index, or `nil` before the first
+  one. Handlers must answer `503` while it is `nil`.
+- `BuildIndex` is a stub: it records only the slot and state root.
+
+### What to build: the `Index` contents
+
+An `Index` is immutable after it is published. Copy what we serve out of the
+state, then drop the state so the decoded SSZ can be garbage-collected.
+
+Per validator (indexed by validator index):
+
+- `pubkey` (48 bytes) and `withdrawal_credentials` (32 bytes)
+- `balance` (from `state.balances`) and `effective_balance`, in gwei
+- `slashed`
+- `activation_eligibility_epoch`, `activation_epoch`, `exit_epoch` and
+  `withdrawable_epoch`
+- `status`, computed when the index is built (see below)
+
+Lookups:
+
+- `pubkey → validator index`, a map with a `[48]byte` key
+- `withdrawal address → []validator index`, sorted ascending, for validators
+  whose credentials start with `0x01` or `0x02` (key: the last 20 bytes)
+- an exact 32-byte credential lookup for
+  `withdrawalCredentials/{32-byte value}`. Either a separate map, or filter
+  the address bucket by the full credential.
+- **pending deposit pubkeys:** the set of pubkeys in `state.pending_deposits`
+  (Electra and later), for the double-deposit check. Together with the
+  `pubkey → validator index` map, it answers "has this key been deposited?"
+  A pubkey can appear in both, e.g. a top-up for an existing validator.
+
+Aggregates for the landing page:
+
+- `epoch = slot / SLOTS_PER_EPOCH` (32 on both networks; better read from
+  `/eth/v1/config/spec` at startup)
+- active validator count, where "active" means
+  `activation_epoch <= epoch < exit_epoch`
+- the sum of active validators' effective balances, in gwei
+- `genesis_time` (a field in the state), for ethstore's `day`
+
+**Statuses are not in the SSZ state.** The beacon API derives them, and we
+must derive them the same way, relative to the state's epoch. Follow the
+beacon-API validator status definitions:
+
+| Status | Condition |
+|---|---|
+| `pending_initialized` | `activation_eligibility_epoch == FAR_FUTURE` |
+| `pending_queued` | otherwise, `epoch < activation_epoch` |
+| `active_ongoing` | `activation_epoch <= epoch < exit_epoch`, `exit_epoch == FAR_FUTURE` |
+| `active_exiting` | active, `exit_epoch != FAR_FUTURE`, not slashed |
+| `active_slashed` | active, `exit_epoch != FAR_FUTURE`, slashed |
+| `exited_unslashed` / `exited_slashed` | `exit_epoch <= epoch < withdrawable_epoch` |
+| `withdrawal_possible` | `withdrawable_epoch <= epoch`, balance `> 0` |
+| `withdrawal_done` | `withdrawable_epoch <= epoch`, balance `== 0` |
+
+Write a table-driven test for every row. Also check a handful of real
+validators against a beacon node's `/eth/v1/beacon/states/head/validators`.
+
+**Memory:** a Mainnet state is a few hundred MB of SSZ. During a swap the old
+index (still being read) and the new one coexist. The estimate is a peak of
+1–2 GB, not yet measured. Measure heap and build time against a Mainnet node
+before tuning anything. Build the new index in one pass and preallocate the
+slices and maps (the validator count is known).
+
+## Deposit indexer (deposit-indexer mode)
+
+Nothing exists yet beyond the subcommand. This is the agreed design.
+
+### Purpose
+
+The deposit index serves exactly one endpoint, `validator/eth1/{address}`
+(the validators a wallet deposited for, used by Top Up). The sender of a
+deposit transaction is not in consensus state, and `DepositEvent` has no
+indexed fields to filter on, so we index every event ourselves.
+
+The double-deposit check (`validator/{pubkeys}/deposits`) does **not** use
+this index. It is served from the beacon state (see
+[Decisions](#decisions)).
+
+### Source
+
+- **Contract:** the deposit contract, emitting
+  `DepositEvent(bytes pubkey, bytes withdrawal_credentials, bytes amount, bytes signature, bytes index)`.
+  None of the fields are indexed. Decode the data with go-ethereum's `abi`
+  package and check the lengths: 48, 32, 8, 96 and 8 bytes. `amount` and
+  `index` are little-endian. All four of pubkey, withdrawal credentials,
+  amount and signature are needed to verify the signature, but only the
+  pubkey and the result are stored.
+- **Address and chain:** `0x00000000219ab540356cBB839Cbe05303d7705Fa` on
+  both Mainnet and Hoodi. Read it from the beacon node's
+  `/eth/v1/config/deposit_contract` at startup, or from config, and check the
+  execution node's chain ID matches.
+- **Start block:** Mainnet 11052984 (contract deployment). Hoodi: the
+  contract is in genesis, so block 0. Verify both before relying on them.
+  Make it configurable, with per-network defaults.
+- **Sender:** `from` of the transaction that emitted the log. Batch
+  `eth_getTransactionByHash` (or `eth_getBlockReceipts`) over JSON-RPC. Read
+  `from` from the raw JSON. Note that deposits made through batching
+  contracts record the EOA that called the batcher.
+- **Block timestamp and hash:** fetch headers as raw JSON
+  (`eth_getBlockByNumber(n, false)`). Don't recompute block hashes with
+  go-ethereum's header type: a go-ethereum release that lags a fork would
+  compute them wrongly.
+
+### Indexing loop
+
+1. Backfill from the cursor, or the start block, to `head − confirmations`
+   in ranges of N blocks (configurable, e.g. 2000). Halve the range when the
+   node rejects a large `eth_getLogs`.
+2. For each range: decode the logs, fetch senders and the range's last
+   header, and verify each deposit's signature. Keep only the first deposit
+   of each (sender, pubkey) within the range, then insert those rows and
+   advance the cursor in **one transaction**, using `ON CONFLICT DO NOTHING`.
+   That skips pairs already stored from earlier ranges, and makes re-running
+   a range idempotent.
+3. Then follow the chain the same way.
+4. **Reorgs:** stay `confirmations` blocks behind head (configurable,
+   default 12). On every iteration, compare the cursor's stored block hash
+   with the canonical hash at that height. If they differ, delete rows above
+   `cursor − rewind` (e.g. 64 blocks) and resume from there.
+
+### Schema
+
+Decided. This is the first migration, `0001_deposits.sql`.
+
+```sql
+-- One row per (sender, pubkey): the sender's first deposit of that pubkey.
+-- Later deposits of the same pubkey by the same sender are not stored.
+CREATE TABLE deposits (
+  block_number    bigint  NOT NULL,
+  log_index       integer NOT NULL,
+  tx_hash         bytea   NOT NULL CHECK (length(tx_hash) = 32),  -- to trace a row to the chain
+  from_address    bytea   NOT NULL CHECK (length(from_address) = 20),
+  pubkey          bytea   NOT NULL CHECK (length(pubkey) = 48),
+  valid_signature boolean NOT NULL,
+  PRIMARY KEY (block_number, log_index),
+  -- Keeps only the first deposit: blocks are inserted in ascending order
+  -- with ON CONFLICT DO NOTHING.
+  CONSTRAINT deposits_sender_pubkey_uq UNIQUE (from_address, pubkey)
+);
+
+-- validator/eth1/{address}: the sender's pubkeys in first-deposit order,
+-- paginated. Index-only scan; the table itself is never read.
+CREATE INDEX deposits_sender_order_idx
+  ON deposits (from_address, block_number, log_index)
+  INCLUDE (pubkey, valid_signature);
+
+-- Single row: how far the index has been built, and for which chain.
+CREATE TABLE deposit_cursor (
+  id               boolean     PRIMARY KEY DEFAULT true CHECK (id),
+  chain_id         bigint      NOT NULL,
+  contract_address bytea       NOT NULL CHECK (length(contract_address) = 20),
+  block_number     bigint      NOT NULL,  -- every block up to here is indexed
+  block_hash       bytea       NOT NULL CHECK (length(block_hash) = 32),
+  block_ts         bigint      NOT NULL,  -- unix seconds, of block_number
+  updated_at       timestamptz NOT NULL DEFAULT now()
+);
+```
+
+Why it looks like this:
+
+- **Freshness needs a cursor.** Most blocks contain no deposits, so
+  `max(block_number)` over `deposits` says nothing about how far indexing
+  has got. The cursor row records "indexed through block N". Checking it is
+  one primary-key lookup.
+  - `api` compares `block_ts` with wall-clock time against the maximum lag;
+    no row means the index isn't ready (503).
+  - `deposit-indexer` compares `block_number` with `head − confirmations`.
+  - `chain_id` and `contract_address` are written once and checked at every
+    startup, so an indexer pointed at the wrong network's database refuses
+    to run.
+- **Only first deposits are stored.** The only reader is `eth1/{address}`:
+  one entry per pubkey, ordered by first deposit, with that deposit's
+  `valid_signature`. Top-ups and other repeat deposits are never read, so they
+  aren't kept.
+  - A single sender (e.g. a large staking operator) can have 100k+ pubkeys.
+    A page is an index-only range scan of `limit + offset` entries of
+    `deposits_sender_order_idx`, however large the sender. Measured on 2M
+    synthetic rows with one 200k-deposit sender: 0.13 ms for the first page,
+    29 ms at offset 100,000.
+- **Keeping the first deposit needs no extra logic.** Ranges are inserted in
+  ascending block order with `ON CONFLICT DO NOTHING`, so the
+  `(from_address, pubkey)` unique constraint keeps whichever deposit arrived
+  first. Within one range, the indexer drops later duplicates itself before
+  inserting.
+- **Rewinds stay correct.** A reorg rewind deletes every row above some
+  block. If it deletes a pair's first deposit, every later deposit of that
+  pair is also above the rewind point. Re-indexing from there finds the
+  correct first deposit again. Nothing is recomputed.
+- **The primary key** gives idempotent re-inserts, the range for rewind
+  deletes, and the canonical ordering.
+
+Queries the indexes serve:
+
+```sql
+-- Freshness (api, every eth1 request; can be cached for a second or two)
+SELECT block_number, block_ts FROM deposit_cursor;
+
+-- validator/eth1/{address}: see "Serving validator/eth1/{address}" below
+
+-- Indexer: insert a range's first deposits      → deposits_sender_pubkey_uq
+INSERT INTO deposits (block_number, log_index, tx_hash, from_address, pubkey, valid_signature)
+VALUES … ON CONFLICT DO NOTHING;
+
+-- Indexer: reorg rewind                         → primary key
+DELETE FROM deposits WHERE block_number > $1;
+```
+
+#### Serving `validator/eth1/{address}`
+
+The Top Up page calls this with the connected wallet's address and no
+`limit` (so 100), and uses the first 50 pubkeys. Each response item is
+`{publickey, validatorindex, valid_signature}`. The handler does this:
+
+1. **Readiness.** Return 503 if no beacon index has been built yet
+   (`Indexer.Current()` is `nil`): step 3 depends on it. Then read
+   `deposit_cursor`, which may be cached briefly. If there's no row, the
+   schema version is wrong, or `block_ts` is older than the maximum lag,
+   return 503.
+2. **One page of pubkeys, with signature validity**, in one index-only scan
+   of `deposits_sender_order_idx`:
+
+   ```sql
+   -- $1 = address (20 bytes), $2 = limit, $3 = offset
+   SELECT pubkey, valid_signature
+   FROM deposits
+   WHERE from_address = $1
+   ORDER BY block_number, log_index
+   LIMIT $2 OFFSET $3;
+   ```
+
+3. **Validator index**, from memory rather than Postgres: look each pubkey up
+   in the `beacon.Index` loaded in step 1 (load it once per request). Use
+   `null` when the pubkey isn't there: deposited but not yet processed by the
+   beacon chain.
+4. **Respond** `200` with the rows in query order. No rows means
+   `data: []`: an address that made no deposits, or an offset past the end.
+
+Run `ANALYZE deposits` once the backfill finishes. The table is append-only
+apart from rewinds, so autovacuum keeps the visibility map current enough for
+index-only scans.
+
+### Migrations
+
+Decided: migrations live in this repository and are applied at startup when
+the database is behind.
+
+- **Location and naming:** `internal/store/migrations/NNNN_description.sql`,
+  embedded in the binary with `embed.FS`. Forward-only: no down migrations.
+  Fix a mistake with a new migration, and never edit one that has been
+  merged.
+- **Application:** at startup, compare the database's schema version with
+  the newest embedded migration.
+  - **Behind:** apply the missing migrations in order, each in its own
+    transaction.
+  - **Up to date:** continue.
+  - **Ahead** (an older binary against a newer database, e.g. after a
+    rollback): refuse to start.
+- **Concurrency:** during a rolling deploy two `deposit-indexer` processes
+  can briefly overlap. Hold a Postgres advisory lock while checking and
+  applying, so exactly one migrates and the other waits, then finds the
+  database up to date. Run one indexer in steady state. The indexing loop
+  should also hold a session-level advisory lock, so a second indexer waits
+  rather than racing on the cursor.
+- **Tooling (decided):** `github.com/pressly/goose/v3`'s `Provider`, reading
+  the embedded `embed.FS`, recording versions in goose's own table, with a
+  Postgres session locker for the advisory lock.
+- **Which process migrates (decided):** only `deposit-indexer`. It is the
+  only process with write access to the database. `api` connects with a
+  read-only user and checks that the schema version equals its newest
+  embedded migration. While it doesn't (the indexer hasn't migrated yet, or
+  the database is newer), `api` keeps serving and answers 503 on
+  `validator/eth1/{address}`. No other endpoint depends on Postgres. `api`
+  re-checks the version periodically (e.g. alongside the cursor freshness
+  check), so it starts serving that endpoint once the indexer has migrated,
+  without a restart.
+
+### Signature validity (`valid_signature`)
+
+The frontend doesn't read this field, but the spec requires it on
+`validator/eth1/{address}` items.
+
+- **When:** the indexer verifies every deposit as it decodes it, and stores
+  the result on the row it keeps: the sender's first deposit of the pubkey.
+  The signature itself is not stored.
+- **Check:** `bls.Verify(pubkey, signing_root, signature)` with
+  `signing_root = hash_tree_root(SigningData{hash_tree_root(DepositMessage{pubkey, withdrawal_credentials, amount}), domain})`
+  and `domain = compute_domain(DOMAIN_DEPOSIT = 0x03000000, GENESIS_FORK_VERSION, zero root)`.
+- **Genesis fork version:** from `/eth/v1/beacon/genesis`, or config.
+  Mainnet is `0x00000000`, Hoodi `0x10000910`.
+- **Library:** `github.com/supranational/blst/bindings/go` (needs cgo) with
+  the ciphersuite `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`. Treat a
+  pubkey or signature that fails to decompress as invalid.
+- **Test vectors:** `tests/test_utils/test_ssz.py` in
+  `ethereum/staking-deposit-cli` has expected values for
+  `compute_deposit_domain` and `compute_signing_root` with fork version
+  `0x12121212`. Add a sign-then-verify round trip with a generated key.
+
+### Safety: freshness
+
+Two rules. The frontend shows "check unavailable" or a load error on any
+error response, which is safe in both cases.
+
+- **The double-deposit check must never report "not deposited" because our
+  data is behind.** A false negative can lead a user to deposit the same key
+  twice. `validator/{pubkeys}/deposits` is served from the beacon index, so it
+  must return **503** when there is no index yet, or when the indexed state's
+  slot is more than a configurable number of slots behind the wall-clock slot
+  (e.g. 4). Compute the wall-clock slot as
+  `(now − genesis_time) / SECONDS_PER_SLOT`. This is the most important 503
+  in the service.
+- **`validator/eth1/{address}` must not silently drop recent deposits.** It
+  returns **503** when the deposit cursor's block timestamp is older than a
+  configurable maximum lag (e.g. 10 minutes). That includes the whole
+  initial backfill.
+
+## Endpoint implementation notes
+
+| Endpoint | Source | Notes |
+|---|---|---|
+| `GET /api/v1/epoch/latest` | beacon index | `{epoch, validatorscount}`. The count is active validators. |
+| `GET /api/v1/ethstore/latest` | beacon index | `effective_balances_sum_wei = active effective balance sum (gwei) × 1e9`, as a float64. `apr` from the formula above, with total ETH staked = that sum in ETH. `day = floor((now − genesis_time) / 86400)`. |
+| `GET /api/v1/validator/{indexOrPubkey}` | beacon index | Up to 100 indices and pubkeys, mixed. Dedupe, omit unknown, sort by index. Include `name: ""` and `lastattestationslot: 0`. Clamp epochs to `9223372036854775807`. |
+| `GET /api/v1/validator/withdrawalCredentials/{x}` | beacon index | 20 bytes: address bucket. 32 bytes: exact credentials. Sorted by index, then `offset`/`limit`. Returns `{publickey, validatorindex}`. |
+| `GET /api/v1/validator/{pubkeys}/deposits` | beacon index | One `{publickey}` item per requested pubkey that is a validator or in `pending_deposits`, in request order, deduplicated. Pubkeys found in neither are omitted. `publickey` must be `0x`-prefixed: the frontend strips the first two characters before comparing. Apply the beacon staleness 503 (see [Safety: freshness](#safety-freshness)). |
+| `GET /api/v1/validator/eth1/{address}` | Postgres + beacon index | One row per distinct pubkey the address deposited for, ordered by first deposit, paginated. See [Serving `validator/eth1/{address}`](#serving-validatoreth1address) for the query and steps. |
+
+**Every endpoint that reads the beacon index returns `503` while
+`Indexer.Current()` is `nil`.** That is all six, including
+`validator/eth1/{address}`, which reads it for `validatorindex`. A handler
+loads the index once and uses that one `*Index` for the whole request. The
+deposits endpoint must also return it when the index is stale
+(see [Safety: freshness](#safety-freshness)). Applying the same staleness
+rule to the other beacon-backed endpoints is reasonable but not required.
+
+### Health and readiness
+
+Decided: `api` starts listening immediately. Two operational endpoints sit
+beside the API:
+
+| Endpoint | Returns 200 when | Use |
+|---|---|---|
+| `GET /healthz` | the process is running | liveness checks: restart only if this fails |
+| `GET /readyz` | a beacon index has been built and is not stale (the same slot-lag threshold as the deposits endpoint) | readiness checks: load balancers and rolling deploys route only to ready replicas |
+
+- **`/readyz` returns 503 otherwise,** with a short JSON body saying why
+  (e.g. no index yet, index N slots behind). `/healthz` has no failure case:
+  if the process can answer, it is alive.
+- **`/readyz` does not depend on Postgres.** Only `validator/eth1/{address}`
+  uses it, and a database outage must not take the other five endpoints out
+  of rotation. That endpoint reports its own 503.
+- **Not part of the beaconcha.in contract,** so they are not in
+  `openapi.yaml`. Mount them outside the spec-validated router (the
+  validation middleware rejects routes the spec doesn't define), or add a
+  `Skipper` for them.
+- **The beacon node may be down at startup.** `api` keeps running and stays
+  not-ready until it can fetch a state, instead of exiting. Today it exits
+  if the beacon node is unreachable at startup; go-eth2-client's
+  `WithAllowDelayedStart` is the likely fix.
+
+## Configuration
+
+`cmd/launchpad-backend/config.go`. Each setting is a flag, a `LAUNCHPAD_*`
+environment variable and a key in the YAML file named by `--config`. That is
+also the order of priority, falling back to defaults.
+[`config.example.yaml`](config.example.yaml) lists every key.
+
+To add a setting: add a flag on the subcommand (or a persistent flag on root
+if it's shared), add a field with a matching `mapstructure` tag to the
+config struct, add it to `config.example.yaml`, and extend `config_test.go`
+if the parsing isn't trivial. Viper only finds environment variables for
+keys registered as flags, so every setting must be a flag.
+
+Settings still to add: `database-url` (both modes), `execution-url`,
+confirmations, rewind depth, the `eth_getLogs` range, the start block,
+maximum deposit lag, maximum beacon index lag in slots, and CORS origins.
+
+## Repository layout and workflow
+
+```
+cmd/launchpad-backend/   main, cobra commands, config loading, mode runners
+internal/api/            generated server (api.gen.go), handlers (server.go), validation
+internal/beacon/         head follower and in-memory index
+docs/                    beaconcha.in audit
+openapi.yaml             API contract (edit this, then go generate)
+config.example.yaml      every config key, with defaults
+```
+
+Expected additions: `internal/deposit/` (log decoding, signature
+verification), `internal/store/` (Postgres, migrations) and
+`internal/depositindexer/` (the follow loop).
+
+- **Build and test:** `go build ./...`, `go vet ./...` and
+  `go test -race ./...`. Go 1.26 is required; with `GOTOOLCHAIN=auto` (the
+  default), Go downloads it.
+- **Regenerate the server:** `go generate ./internal/api`.
+- **Commits:** small and scoped. Agree the scope of each one before
+  starting, and leave the rest as stubs. Keep generated code in the same
+  commit as the spec change that produced it.
+- **Tests:**
+  - Handlers can be tested through `NewHandler` with a fake
+    `StrictServerInterface` or a fake `IndexSource` (see
+    `internal/api/server_test.go`).
+  - The beacon follower is tested against a fake client (see
+    `internal/beacon/indexer_test.go`). Avoid `time.Sleep`-based
+    assertions where a condition can be polled.
+
+## Remaining work
+
+Suggested order, one commit (or PR) each:
+
+1. **Index contents.** Fill in `BuildIndex`: per-validator fields, lookups
+   (including pending deposit pubkeys), aggregates and the status table. Write a table-driven status test.
+   Measure memory and build time against a Mainnet beacon node.
+2. **Beacon-backed handlers.** `epoch/latest`, `ethstore/latest` (APR),
+   `validator/{ids}`, `withdrawalCredentials` and `validator/{pubkeys}/deposits`
+   (with the staleness 503), with 503 before the first index. Includes the
+   spec change slimming the `Deposit` schema to `publickey`.
+3. **Postgres and migrations.** Add `internal/store`, `database-url`, the
+   `0001_deposits.sql` migration, and apply-on-startup under an advisory lock
+   (see [Migrations](#migrations)). Test against a real Postgres, e.g. in
+   Docker.
+   - Behind, up to date and ahead.
+   - Two processes migrating at once.
+4. **Deposit indexer.** Decoding, backfill, follow, reorg handling and the
+   cursor. Test against a fake JSON-RPC server, then on Hoodi.
+5. **Signature verification** (`valid_signature`), with the test vectors
+   above.
+6. **`validator/eth1/{address}`** with the cursor freshness 503.
+7. **Operations.**
+   - CORS (the browser calls the API directly)
+   - `/healthz` and `/readyz` (see [Health and readiness](#health-and-readiness)),
+     and starting without a reachable beacon node
+   - Prometheus metrics: head slot lag, index build time, deposit cursor lag
+   - Dockerfile
+   - a decision on rate limiting (the spec allows `429`)
+8. **End-to-end check on Hoodi.** Compare our responses with beaconcha.in's
+   for a sample of addresses and pubkeys. Then point a Launchpad build at us
+   with `REACT_APP_LAUNCHPAD_API_URL`.
+
+## Open questions
+
+- **Large deposit files.** The frontend sends every pubkey in an uploaded
+  deposit file in one deposits request, but the spec caps it at 100. Do we
+  raise the cap, or change the frontend to send batches of 100? Today the
+  frontend shows "check unavailable" for files over 100 keys.
+- **Unknown YAML keys** are ignored silently, because one file can serve
+  both modes. Should typos be caught somehow?
+- **Rate limiting.** In-process, or at the reverse proxy?
+- **Beacon index staleness threshold.** How many slots behind the wall clock
+  before the deposits endpoint returns 503? Suggested default: 4 (48 s). A
+  missed proposal makes head lag by a slot legitimately.
+- **Top Up status labels.** The status label in the Top Up table shows blank
+  for `withdrawal_possible`/`withdrawal_done`. That is a frontend cosmetic
+  issue, deliberately out of our scope.

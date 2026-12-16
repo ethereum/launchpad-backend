@@ -185,15 +185,22 @@ paths:
     get:
       tags: [Validator]
       operationId: getValidatorDeposits
-      summary: Deposits made for the given pubkeys
+      summary: Which of the given pubkeys have been deposited
       description: |
         Used to detect double deposits before a deposit file is submitted.
-        Returns every deposit made to the deposit contract for any of the
-        given pubkeys: processed deposits, pending deposits and deposit logs
-        not yet seen by the beacon chain. Pubkeys with no deposits are omitted.
+        Returns one item for each given pubkey that has been deposited, meaning
+        it is in the head beacon state's validator registry or in its
+        `pending_deposits` queue. Since Electra, a deposit enters
+        `pending_deposits` in the block that includes its transaction.
+        Pubkeys that are in neither are omitted.
 
-        The frontend reads only `publickey`. It treats anything but `200`
-        with `status: "OK"` and a non-null `data` as "check unavailable".
+        Unlike beaconcha.in, this returns one item per pubkey rather than one
+        per deposit, and only `publickey`. The frontend reads only
+        `publickey`. It treats anything but `200` with `status: "OK"` and a
+        non-null `data` as "check unavailable".
+
+        Returns 503 if the beacon state is missing or more than a few slots
+        old, so a stale state can never report a deposited key as new.
       parameters:
         - name: pubkey
           in: path
@@ -425,10 +432,6 @@ components:
       description: Validator index (decimal), or BLS pubkey with optional `0x` prefix, any case.
       type: string
       pattern: '^([0-9]+|(0x)?[0-9a-fA-F]{96})$'
-    Address:
-      description: Execution-layer address, `0x`-prefixed lowercase hex.
-      type: string
-      pattern: '^0x[0-9a-f]{40}$'
     AddressInput:
       description: Execution-layer address, `0x` prefix optional, any case (checksummed accepted).
       type: string
@@ -438,9 +441,6 @@ components:
         `0x`-prefixed lowercase hex (32 bytes). The first byte is the type
         (`0x00` BLS, `0x01` execution, `0x02` compounding). For `0x01`/`0x02`
         the last 20 bytes are the withdrawal address.
-      type: string
-      pattern: '^0x[0-9a-f]{64}$'
-    Hash32:
       type: string
       pattern: '^0x[0-9a-f]{64}$'
     EpochNumber:
@@ -584,43 +584,12 @@ components:
           format: int64
 
     Deposit:
-      description: One DepositEvent from the deposit contract.
+      description: |
+        A pubkey that has been deposited: it is a validator or in the pending
+        deposit queue. beaconcha.in returns per-deposit transaction details
+        here; the Launchpad reads only `publickey`.
       type: object
       required: [publickey]
       properties:
         publickey:
           $ref: '#/components/schemas/Pubkey'
-        amount:
-          description: Deposit amount in gwei.
-          allOf:
-            - $ref: '#/components/schemas/Gwei'
-        withdrawal_credentials:
-          $ref: '#/components/schemas/WithdrawalCredentials'
-        signature:
-          description: BLS signature, `0x`-prefixed hex (96 bytes).
-          type: string
-          pattern: '^0x[0-9a-f]{192}$'
-        valid_signature:
-          type: boolean
-        from_address:
-          description: Sender of the transaction that emitted the event.
-          allOf:
-            - $ref: '#/components/schemas/Address'
-        tx_hash:
-          $ref: '#/components/schemas/Hash32'
-        tx_index:
-          type: integer
-        block_number:
-          type: integer
-          format: int64
-        block_ts:
-          description: Block timestamp, Unix seconds.
-          type: integer
-          format: int64
-        merkletree_index:
-          description: Deposit index from the event, `0x`-prefixed little-endian hex (8 bytes), as emitted.
-          type: string
-          pattern: '^0x[0-9a-f]{16}$'
-        removed:
-          description: Whether the log was removed by a reorg. Always `false` here; removed logs are deleted.
-          type: boolean
