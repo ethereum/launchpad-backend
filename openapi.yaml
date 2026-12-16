@@ -2,6 +2,9 @@ openapi: 3.1.0
 info:
   title: Staking Launchpad Backend API
   version: 0.1.0
+  license:
+    name: AGPL-3.0-only
+    identifier: AGPL-3.0-only
   description: |
     Read-only API that replaces the beaconcha.in v1 endpoints used by the
     Staking Launchpad. Paths, the `{status, data}` envelope and field names
