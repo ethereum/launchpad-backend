@@ -94,8 +94,8 @@ func testIndex(t *testing.T) *beacon.Index {
 
 func testServer(t *testing.T) http.Handler {
 	t.Helper()
-	s := NewServer()
-	s.now = func() time.Time { return time.Unix(testGenesis+10*86400+43200, 0) }
+	s := NewServer(testDeposits(), 10*time.Minute)
+	s.now = func() time.Time { return testNow }
 	return newHandler(t, s, staticIndex{testIndex(t)})
 }
 

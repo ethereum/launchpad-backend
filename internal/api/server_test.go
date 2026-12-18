@@ -85,7 +85,7 @@ var routes = []struct {
 	{"/api/v1/validator/123456", "GetValidators", true},
 	{"/api/v1/validator/1,2," + testPubkey, "GetValidators", true},
 	{"/api/v1/validator/" + testPubkey + "/deposits", "GetValidatorDeposits", false},
-	{"/api/v1/validator/eth1/" + testAddress, "GetValidatorsByDepositor", false},
+	{"/api/v1/validator/eth1/" + testAddress, "GetValidatorsByDepositor", true},
 	{"/api/v1/validator/withdrawalCredentials/" + testAddress + "?limit=100&offset=200", "GetValidatorsByWithdrawalCredentials", true},
 }
 
@@ -95,7 +95,7 @@ func TestRoutes(t *testing.T) {
 	index := staticIndex{testIndex(t)}
 	for _, tt := range routes {
 		t.Run(tt.want, func(t *testing.T) {
-			rec := &recorder{Server: NewServer()}
+			rec := &recorder{Server: newServer()}
 			code, _ := do(t, newHandler(t, rec, index), tt.path)
 			if rec.called != tt.want {
 				t.Errorf("%s routed to %q, want %q", tt.path, rec.called, tt.want)
@@ -117,7 +117,7 @@ func TestRoutes(t *testing.T) {
 func TestIndexNotReady(t *testing.T) {
 	for _, tt := range routes {
 		t.Run(tt.want, func(t *testing.T) {
-			rec := &recorder{Server: NewServer()}
+			rec := &recorder{Server: newServer()}
 			code, env := do(t, newHandler(t, rec, noIndex{}), tt.path)
 			if !tt.useIndex {
 				if code != http.StatusNotImplemented || rec.called != tt.want {
@@ -153,7 +153,7 @@ func TestIndexOperationsMatchRoutes(t *testing.T) {
 }
 
 func TestErrorsUseEnvelope(t *testing.T) {
-	h := newHandler(t, NewServer(), noIndex{})
+	h := newHandler(t, newServer(), noIndex{})
 	tests := []struct {
 		path string
 		code int
@@ -229,7 +229,7 @@ func TestRequestValidation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rec := &recorder{Server: NewServer()}
+			rec := &recorder{Server: newServer()}
 			code, env := do(t, newHandler(t, rec, index), tt.path)
 			if tt.valid {
 				if code == http.StatusBadRequest || rec.called == "" {

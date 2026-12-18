@@ -15,6 +15,7 @@ import (
 
 	"github.com/ethereum/launchpad-backend/internal/api"
 	"github.com/ethereum/launchpad-backend/internal/beacon"
+	"github.com/ethereum/launchpad-backend/internal/store"
 )
 
 func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
@@ -32,7 +33,20 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
 	}
 	indexer := beacon.NewIndexer(bc, cfg.StateTimeout, log.With("component", "beacon"))
 
-	handler, err := api.NewHandler(api.NewServer(), indexer, log.With("component", "api"))
+	// Postgres serves only validator/eth1/{address}: start, and serve the
+	// rest, even while it is unreachable.
+	st, err := store.New(cfg.DatabaseURL, cfg.DatabaseMaxConns)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	if err := st.CheckSchema(checkCtx); err != nil {
+		log.Warn("deposit index not available yet; validator/eth1/{address} returns 503 until it is", "err", err)
+	}
+	cancel()
+
+	handler, err := api.NewHandler(api.NewServer(st, cfg.MaxDepositLag), indexer, log.With("component", "api"))
 	if err != nil {
 		return err
 	}

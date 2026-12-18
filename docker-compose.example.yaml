@@ -73,10 +73,10 @@ services:
       # Sent with every beacon node request. Uncomment it if your node needs
       # an API key.
       # LAUNCHPAD_BEACON_HEADER: "Authorization: Bearer ${RPC_API_KEY:?set RPC_API_KEY in .env}"
-      # Read-only user. api doesn't read Postgres yet: it will for
-      # validator/eth1/{address}.
+      # Read-only user, for validator/eth1/{address}.
       LAUNCHPAD_DATABASE_URL: postgres://api@postgres:5432/launchpad?sslmode=disable
       PGPASSWORD: ${API_DB_PASSWORD:?set API_DB_PASSWORD in .env}
+      LAUNCHPAD_DATABASE_MAX_CONNS: 2
       LAUNCHPAD_LOG_LEVEL: info
     # A Mainnet index needs about 1-2 GB while a new one is being built.
     mem_limit: 3g

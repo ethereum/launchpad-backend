@@ -19,6 +19,15 @@ state-timeout: 2m # timeout for fetching one beacon state
 # secret store over this file.
 beacon-header: []
 #  - "Authorization: Bearer ..."
+# api: a read-only Postgres user, for validator/eth1/{address}. Required.
+# Contains the password unless PGPASSWORD supplies it: prefer
+# LAUNCHPAD_DATABASE_URL from a secret store over this file. The api starts
+# without Postgres and answers 503 on that endpoint until it is reachable.
+# database-url and database-max-conns are shared with deposit-indexer, so
+# use one file per mode.
+# database-url: ""
+# database-max-conns: 2 # api default; deposit-indexer's is 4
+max-deposit-lag: 10m # oldest deposit index validator/eth1/{address} serves
 
 # deposit-indexer
 network: "" # mainnet or hoodi (required unless beacon-url is set)
