@@ -56,6 +56,16 @@ type Snapshot struct {
 	pubkeys map[phase0.BLSPubKey]struct{}
 }
 
+// NewSnapshot returns a valid Snapshot of a gap of blocks blocks from head
+// back to idx's coverage hash, holding pubkeys' deposits.
+func NewSnapshot(idx *beacon.Index, head execution.Header, blocks int, pubkeys []phase0.BLSPubKey) *Snapshot {
+	set := make(map[phase0.BLSPubKey]struct{}, len(pubkeys))
+	for _, pk := range pubkeys {
+		set[pk] = struct{}{}
+	}
+	return &Snapshot{Index: idx, Valid: true, Head: head, Blocks: blocks, pubkeys: set}
+}
+
 // Deposited reports whether pk is in the snapshot's index or its gap. A
 // false answer means "never deposited" only if the snapshot is Valid and
 // fresh, and its Index is not optimistic: the caller checks those.
@@ -190,7 +200,7 @@ func (g *Gap) walk(ctx context.Context, idx *beacon.Index, head execution.Header
 	}
 
 	walked := map[[32]byte]*block{cov.header.Hash: cov}
-	pubkeys := map[phase0.BLSPubKey]struct{}{}
+	var pubkeys []phase0.BLSPubKey
 	h := head
 	for h.Number > cov.header.Number {
 		b, err := g.withLogs(ctx, h)
@@ -198,9 +208,7 @@ func (g *Gap) walk(ctx context.Context, idx *beacon.Index, head execution.Header
 			return nil, err
 		}
 		walked[h.Hash] = b
-		for _, pk := range b.pubkeys {
-			pubkeys[pk] = struct{}{}
-		}
+		pubkeys = append(pubkeys, b.pubkeys...)
 		parent, err := g.header(ctx, h.ParentHash)
 		if err != nil {
 			return nil, err
@@ -218,7 +226,7 @@ func (g *Gap) walk(ctx context.Context, idx *beacon.Index, head execution.Header
 		// the index is on another branch than the execution node.
 		return invalid, nil
 	}
-	return &Snapshot{Index: idx, Valid: true, Head: head, Blocks: int(head.Number - cov.header.Number), pubkeys: pubkeys}, nil //nolint:gosec // at most MaxBlocks
+	return NewSnapshot(idx, head, int(head.Number-cov.header.Number), pubkeys), nil //nolint:gosec // at most MaxBlocks
 }
 
 // header returns the block with hash from the cache, or fetches its header.

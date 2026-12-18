@@ -59,18 +59,18 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | Area | State |
 |---|---|
 | OpenAPI spec (`openapi.yaml`) | Done. Lints clean with Redocly. |
-| HTTP server, routing, request validation | Done. The deposits handler is a stub returning 501. |
+| HTTP server, routing, request validation | Done. |
 | Configuration (flags, env, YAML) | Done. |
-| Beacon state follower (fetch on head, coalesce, RCU swap) | Done. Building the index from a state is a stub. |
+| Beacon state follower (fetch on head, coalesce, RCU swap) | Done. |
 | Beacon index contents and status computation | Done, including the deposit-gap fields (coverage hash, pending deposit and builder pubkeys, optimistic flag). The coverage hash was checked against a Mainnet (Fulu) block; Gloas is covered by unit tests only. |
 | Beacon-backed handlers (4 endpoints) | Done: `epoch/latest`, `ethstore/latest`, `validator/{ids}`, `withdrawalCredentials`. |
-| Deposit gap and the double-deposit check | The gap is done (`internal/gap`). The deposits endpoint is still a stub. |
+| Deposit gap and the double-deposit check | Done: `internal/gap` and `internal/api/doubledeposit.go`. Checked live on Mainnet (Fulu). Still to do: a check against the Hoodi (Gloas) case. |
 | Deposit indexer and Postgres | Done: `internal/store` (goose migrations, cursor, rewind, indexer lock), `internal/depositindexer` (backfill, follow, reorgs, branch checks), network presets, and Postgres in `docker-compose.example.yaml`. Run against a Mainnet archive node (reth); a full backfill takes a few hours. |
 | Deposit signature verification | Done: `internal/deposit`, blst. Tested on real Mainnet deposits, valid and invalid. |
 | Deposit-backed handler (`validator/eth1/{address}`) | Done: `internal/api/deposits.go`, with the schema, chain and cursor freshness 503s. |
 | CI (GitHub Actions, golangci-lint) | Done: `.github/workflows/ci.yml` and `.golangci.yml`. |
 | Container image and ghcr releases | Done: `Dockerfile`, `docker-compose.example.yaml` (run against Mainnet) and `.github/workflows/release.yml`. No release has been tagged yet. |
-| CORS, health checks, Prometheus metrics | Done (`internal/api/cors.go`, `internal/api/health.go`, `internal/api/metrics.go`, `internal/beacon/metrics.go`, `internal/depositindexer/metrics.go`). The deposit-gap metrics come with step 2a. |
+| CORS, health checks, Prometheus metrics | Done (`internal/api/cors.go`, `internal/api/health.go`, `internal/api/metrics.go`, `internal/beacon/metrics.go`, `internal/depositindexer/metrics.go`, `internal/gap/metrics.go`). |
 | Tested against a real beacon or execution node | Yes: the beacon handlers and the deposit indexer, on Mainnet, through Compose. |
 
 ## Architecture
@@ -151,7 +151,7 @@ conventions in its `info.description` apply everywhere. In brief:
 - Batch endpoints take at most 100 items. List endpoints take
   `limit` (1–200, default 100) and `offset`.
 - `503` means data is unavailable or too stale to serve safely (see below).
-  `501` is returned by stub handlers only.
+  `501` is returned by stub handlers only; none remain.
 
 **Spec-first workflow:** to change the API, edit `openapi.yaml`, run
 `go generate ./internal/api`, and fix whatever no longer compiles. Never edit
@@ -787,9 +787,10 @@ users looked up which wallets. Requests that match no operation use
 | `launchpad_beacon_state_fetch_failures_total` | counter | | Failed state fetches or builds (the previous index stays in place). |
 | `launchpad_beacon_index_validators` | gauge | | Validators in the current index. |
 | `launchpad_deposit_index_age_seconds` | gauge, computed at scrape time | | Now minus the deposit cursor's block timestamp, as `api` sees it. This is the value its 503 rule uses. |
-| `launchpad_deposit_gap_valid` (step 2a) | gauge | | 1 when the deposit gap reaches the index's coverage hash, otherwise 0. |
-| `launchpad_deposit_gap_blocks` (step 2a) | gauge | | Execution blocks in the current deposit gap. |
-| `launchpad_execution_head_age_seconds` (step 2a) | gauge, computed at scrape time | | Now minus the gap head's timestamp. This is the value the deposits endpoint's 503 rule uses. |
+| `launchpad_deposit_gap_valid` | gauge | | 1 when the deposit gap reaches the index's coverage hash, otherwise 0. |
+| `launchpad_deposit_gap_blocks` | gauge | | Execution blocks in the current deposit gap. |
+| `launchpad_execution_rpc_errors_total` | counter | `method` | Failed JSON-RPC calls of the deposit gap. A missing block is not counted. |
+| `launchpad_execution_head_age_seconds` | gauge, computed at scrape time | | Now minus the gap head's timestamp. This is the value the deposits endpoint's 503 rule uses. |
 
 ### deposit-indexer
 
@@ -830,7 +831,7 @@ with the work that needs them.
 |---|---|---|---|
 | `config` | both | — | YAML file path. **Existing.** |
 | `log-level` | both | `info` | **Existing.** |
-| `network` | both | — (required unless `beacon-url` is set) | **Existing** for `deposit-indexer`. `mainnet` or `hoodi`. Selects the presets in [Source](#source). No default, so a deployment can't silently run against the wrong network. |
+| `network` | both | — (required unless `beacon-url` is set) | **Existing.** `mainnet` or `hoodi`. Selects the presets in [Source](#source). No default, so a deployment can't silently run against the wrong network. For `api`, optional: it reads the deposit contract from the beacon node, and refuses to start if `network` is set and disagrees. |
 | `metrics-listen` | both | `:9090` | **Existing.** Prometheus `/metrics` address (see [Metrics](#metrics)). Keep it off the public network. Empty disables it. |
 | `database-url` | both | — (required) | **Existing.** Postgres URL, e.g. `postgres://user:pass@host:5432/launchpad?sslmode=require`. Each mode uses its own database user: read-write for `deposit-indexer`, read-only for `api`. |
 | `database-max-conns` | both | `4` for `deposit-indexer`, `2` for `api` | **Existing.** Most connections in the mode's Postgres pool, so a small Postgres isn't overrun. Overrides `pool_max_conns` in `database-url`. The indexer needs at least 2: its lock holds one for the whole run, and migrating and committing need another. Budget across every process on the instance: production runs both networks' indexers and apis on one DigitalOcean `db-s-1vcpu-1gb` cluster, which allows only about 22 user connections, so the sum of `database-max-conns` over all processes, plus room for `psql`, must stay under that. Connect directly, never through a transaction-mode pooler such as DO's PgBouncer pools: the indexer's advisory locks are session-level. |
@@ -839,15 +840,15 @@ with the work that needs them.
 | `state-timeout` | api | `2m` | **Existing.** |
 | `beacon-header` | both | none | **Existing.** Extra `"Name: value"` headers for beacon node requests, e.g. an API key. Repeatable; comma-separated in `LAUNCHPAD_BEACON_HEADER`. A credential: errors never quote it and it is never logged. |
 | `max-index-lag` | api | `4` | **Existing.** Slots the beacon index may trail the wall clock before `/readyz` returns 503. Set it from measurements near the production node. |
-| `max-gap-age` | api | `36s` | How old the deposit gap's execution head may be before the deposits endpoint returns 503. Three slots, so one or two missed slots don't trip it. |
-| `max-gap-blocks` | api | `64` | Most execution blocks the deposit gap walk follows before it gives up and marks the gap invalid. |
-| `execution-poll` | api | `2s` | How often `api` polls the execution head to refresh the deposit gap. |
+| `max-gap-age` | api | `36s` | **Existing.** How old the deposit gap's execution head may be before the deposits endpoint returns 503. Three slots, so one or two missed slots don't trip it. |
+| `max-gap-blocks` | api | `64` | **Existing.** Most execution blocks the deposit gap walk follows before it gives up and marks the gap invalid. |
+| `execution-poll` | api | `2s` | **Existing.** How often `api` polls the execution head to refresh the deposit gap. |
 | `max-deposit-lag` | api | `10m` | **Existing.** How old the deposit cursor's block may be before `eth1/{address}` returns 503. |
 | `cors-origins` | api | `*` | **Existing.** Allowed origins, comma-separated in `LAUNCHPAD_CORS_ORIGINS`. The data is public, so `*` is the default. Every response carries the header, errors included; preflights are answered without reaching the API. |
-| `execution-url` | both | — (required) | **Existing** for `deposit-indexer`. Execution node JSON-RPC URL (HTTP or WebSocket). For `api`, it feeds the deposit gap and should be the execution node paired with `beacon-url`. |
+| `execution-url` | both | — (required) | **Existing.** Execution node JSON-RPC URL (HTTP or WebSocket). For `api`, it feeds the deposit gap and should be the execution node paired with `beacon-url`; the api refuses to start if its chain ID differs from the beacon node's. |
 | `confirmations` | deposit-indexer | `12` | **Existing.** Blocks to stay behind head. |
-| `execution-header` | deposit-indexer | none | **Existing.** Extra `"Name: value"` headers for the execution node, like `beacon-header`. A credential. |
-| `execution-timeout` | deposit-indexer | `30s` | **Existing.** Longest one execution node call, or one batch, may take. A hung node then fails the call instead of stalling the loop while the keepalive holds the lock; a timed-out `eth_getLogs` halves the range like any other error. |
+| `execution-header` | both | none | **Existing.** Extra `"Name: value"` headers for the execution node, like `beacon-header`. A credential. |
+| `execution-timeout` | deposit-indexer | `30s` | **Existing.** Longest one execution node call, or one batch, may take. A hung node then fails the call instead of stalling the loop while the keepalive holds the lock; a timed-out `eth_getLogs` halves the range like any other error. The api has no per-call timeout: each deposit-gap refresh has its own 15s deadline. |
 | `poll-interval` | deposit-indexer | `12s` | **Existing.** Wait when caught up, and after an error. |
 | `session-timeout` | deposit-indexer | `1m` | **Existing.** How long Postgres keeps the indexer lock after the indexer goes silent, before a standby can take over. At least `4s`; the indexer pings every quarter of it. |
 | `rewind` | deposit-indexer | `64` | **Existing.** Blocks to delete and re-index after a detected reorg. |
@@ -957,14 +958,11 @@ Suggested order, one commit (or PR) each:
 2. **Beacon-backed handlers.** Done: `epoch/latest`, `ethstore/latest`
    (APR), `validator/{ids}` and `withdrawalCredentials`, with 503 before the
    first index.
-2a. **Deposit gap and the deposits endpoint.** The index fields are done
-   (pending deposit and builder pubkeys, coverage hash, optimistic flag).
-   The shared execution client (`internal/execution`) and the gap walk
-   (`internal/gap`) are done, with the gap tests listed there. Still to
-   do: `execution-url` for `api`, and `validator/{pubkeys}/deposits` with
-   the gap 503 and the stale, optimistic and unknown-key tests (see
-   [Deposit gap](#deposit-gap-the-double-deposit-check)). Then a check
-   against the Hoodi case.
+2a. **Deposit gap and the deposits endpoint.** Done: the index fields,
+   `internal/execution`, `internal/gap` and `validator/{pubkeys}/deposits`
+   with the gap 503, with the tests listed in
+   [Deposit gap](#deposit-gap-the-double-deposit-check). Checked live on
+   Mainnet. Still to do: a check against the Hoodi case (part of step 8).
 3. **Postgres and migrations.** Done.
 4. **Deposit indexer.** Done, tested with a fake execution node and run on
    Mainnet. Still to do: a run on Hoodi, which runs Gloas.

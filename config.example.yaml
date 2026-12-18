@@ -31,6 +31,13 @@ beacon-header: []
 max-deposit-lag: 10m # oldest deposit index validator/eth1/{address} serves
 max-index-lag: 4 # slots the beacon index may trail the clock before /readyz is 503
 cors-origins: ["*"] # origins browsers may call the API from; "*" for any
+# validator/{pubkeys}/deposits: the execution node paired with beacon-url.
+# execution-url (required) and execution-header are shared with
+# deposit-indexer (below). network is optional for the api: if set, the
+# beacon node's chain must match it.
+max-gap-age: 36s # how old the execution head may be before the endpoint is 503
+max-gap-blocks: 64 # most blocks to walk back to the beacon state
+execution-poll: 2s # how often to poll the execution head
 
 # deposit-indexer
 network: "" # mainnet or hoodi (required unless beacon-url is set)

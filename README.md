@@ -4,15 +4,15 @@ A self-hosted backend for the [Staking Launchpad](https://github.com/ethereum/st
 It serves the subset of the beaconcha.in v1 API the Launchpad uses, from a
 beacon node, an execution node and Postgres.
 
-> **Status:** early development. Every endpoint works except
-> `validator/{pubkeys}/deposits`, which is a stub. See [DESIGN.md](DESIGN.md).
+> **Status:** early development. Every endpoint works; the end-to-end check
+> on Hoodi is still to do. See [DESIGN.md](DESIGN.md).
 
 ## Usage
 
 ```sh
 go build ./cmd/launchpad-backend
 ./launchpad-backend api --beacon-url http://localhost:5052 \
-    --database-url postgres://api@localhost:5432/launchpad
+    --execution-url http://localhost:8545 --database-url postgres://api@localhost:5432/launchpad
 ./launchpad-backend deposit-indexer --network mainnet \
     --database-url postgres://indexer@localhost:5432/launchpad --execution-url http://localhost:8545
 ```

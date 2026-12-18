@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/launchpad-backend/internal/beacon"
 )
@@ -89,22 +90,19 @@ var routes = []struct {
 	{"/api/v1/validator/withdrawalCredentials/" + testAddress + "?limit=100&offset=200", "GetValidatorsByWithdrawalCredentials", true},
 }
 
-// TestRoutes checks that each path reaches its operation: the
-// beacon-backed ones answer 200 and the stubs 501.
+// TestRoutes checks that each path reaches its operation and answers 200.
 func TestRoutes(t *testing.T) {
-	index := staticIndex{testIndex(t)}
+	idx := testIndex(t)
+	index := staticIndex{idx}
 	for _, tt := range routes {
 		t.Run(tt.want, func(t *testing.T) {
 			rec := &recorder{Server: newServer()}
+			rec.gap = staticGap{freshSnapshot(idx, time.Now())}
 			code, _ := do(t, newHandler(t, rec, index), tt.path)
 			if rec.called != tt.want {
 				t.Errorf("%s routed to %q, want %q", tt.path, rec.called, tt.want)
 			}
-			want := http.StatusOK
-			if !tt.useIndex {
-				want = http.StatusNotImplemented
-			}
-			if code != want {
+			if want := http.StatusOK; code != want {
 				t.Errorf("status %d, want %d", code, want)
 			}
 		})
@@ -113,15 +111,16 @@ func TestRoutes(t *testing.T) {
 
 // TestIndexNotReady checks that, before the first index, the middleware
 // answers 503 for the operations that read it without calling them, and
-// leaves the others alone.
+// leaves the others alone. The deposits endpoint answers 503 itself: with
+// no index there is no gap snapshot.
 func TestIndexNotReady(t *testing.T) {
 	for _, tt := range routes {
 		t.Run(tt.want, func(t *testing.T) {
 			rec := &recorder{Server: newServer()}
 			code, env := do(t, newHandler(t, rec, noIndex{}), tt.path)
 			if !tt.useIndex {
-				if code != http.StatusNotImplemented || rec.called != tt.want {
-					t.Errorf("stub got %d, called %q", code, rec.called)
+				if code != http.StatusServiceUnavailable || rec.called != tt.want {
+					t.Errorf("got %d, called %q", code, rec.called)
 				}
 				return
 			}

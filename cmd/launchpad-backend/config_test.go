@@ -15,9 +15,13 @@ import (
 // it would have started with.
 func loadAPIConfig(t *testing.T, args ...string) (apiConfig, error) {
 	t.Helper()
-	// database-url is required: supply one unless the test set its own.
+	// database-url and execution-url are required: supply them unless the
+	// test set its own.
 	if _, ok := os.LookupEnv("LAUNCHPAD_DATABASE_URL"); !ok {
 		t.Setenv("LAUNCHPAD_DATABASE_URL", "postgres://api@db/launchpad")
+	}
+	if _, ok := os.LookupEnv("LAUNCHPAD_EXECUTION_URL"); !ok {
+		t.Setenv("LAUNCHPAD_EXECUTION_URL", "http://el:8545")
 	}
 	var got apiConfig
 	cmd := newRootCmd(
@@ -52,7 +56,8 @@ func TestDefaults(t *testing.T) {
 	}
 	if cfg.Listen != ":8080" || cfg.BeaconURL != "http://localhost:5052" || cfg.StateTimeout != 2*time.Minute || cfg.LogLevel != "info" ||
 		cfg.DatabaseURL != "postgres://api@db/launchpad" || cfg.DatabaseMaxConns != 2 || cfg.MaxDepositLag != 10*time.Minute ||
-		fmt.Sprint(cfg.CORSOrigins) != "[*]" || cfg.MaxIndexLag != 4 {
+		fmt.Sprint(cfg.CORSOrigins) != "[*]" || cfg.MaxIndexLag != 4 || cfg.Network != "" || cfg.ExecutionURL != "http://el:8545" ||
+		cfg.MaxGapAge != 36*time.Second || cfg.MaxGapBlocks != 64 || cfg.ExecutionPoll != 2*time.Second {
 		t.Errorf("defaults: %+v", cfg)
 	}
 }
@@ -106,6 +111,11 @@ func TestConfigErrors(t *testing.T) {
 		{"no connections", []string{"--database-max-conns", "0"}, nil, "database-max-conns must be at least 1"},
 		{"zero deposit lag", []string{"--max-deposit-lag", "0s"}, nil, "max-deposit-lag must be positive"},
 		{"no cors origins", []string{"--cors-origins", ""}, nil, "cors-origins must list"},
+		{"no execution node", nil, map[string]string{"LAUNCHPAD_EXECUTION_URL": ""}, "execution-url is required"},
+		{"zero gap age", []string{"--max-gap-age", "0s"}, nil, "max-gap-age must be positive"},
+		{"no gap blocks", []string{"--max-gap-blocks", "0"}, nil, "max-gap-blocks must be at least 1"},
+		{"zero execution poll", []string{"--execution-poll", "0s"}, nil, "execution-poll must be positive"},
+		{"bad execution header", []string{"--execution-header", "nocolon"}, nil, "execution-header 1"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

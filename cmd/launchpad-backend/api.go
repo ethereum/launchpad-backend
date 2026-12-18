@@ -15,6 +15,7 @@ import (
 
 	"github.com/ethereum/launchpad-backend/internal/api"
 	"github.com/ethereum/launchpad-backend/internal/beacon"
+	"github.com/ethereum/launchpad-backend/internal/execution"
 	"github.com/ethereum/launchpad-backend/internal/network"
 	"github.com/ethereum/launchpad-backend/internal/store"
 )
@@ -53,10 +54,28 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
 	}
 	cancel()
 
-	// The deposit index must be for the beacon node's chain and contract.
-	var chain chainHolder
+	// Both deposit endpoints must be for the beacon node's chain and contract.
+	chain := newChainHolder()
 
-	handler, err := api.NewHandler(api.NewServer(st, &chain, cfg.MaxDepositLag), indexer, log.With("component", "api"))
+	execHeaders, err := parseHeaders("execution-header", cfg.ExecutionHeaders)
+	if err != nil {
+		return err
+	}
+	// No per-call timeout: each gap refresh has its own deadline.
+	el, err := execution.DialRPC(ctx, cfg.ExecutionURL, execHeaders, newHTTPClient(30*time.Second), 0)
+	if err != nil {
+		return err
+	}
+	defer el.Close()
+	gaps := &gapHolder{}
+
+	handler, err := api.NewHandler(api.NewServer(api.Config{
+		Deposits:      st,
+		Chain:         chain,
+		MaxDepositLag: cfg.MaxDepositLag,
+		Gap:           gaps,
+		MaxGapAge:     cfg.MaxGapAge,
+	}), indexer, log.With("component", "api"))
 	if err != nil {
 		return err
 	}
@@ -83,7 +102,10 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
 
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return indexer.Run(ctx) })
-	g.Go(func() error { return watchChain(ctx, log.With("component", "chain"), nb, &chain, 5*time.Second) })
+	g.Go(func() error {
+		return watchChain(ctx, log.With("component", "chain"), nb, cfg.Network, chain, 5*time.Second)
+	})
+	g.Go(func() error { return runGap(ctx, log.With("component", "gap"), cfg, chain, el, indexer, gaps, reg) })
 	g.Go(func() error { return serveMetrics(ctx, cfg.MetricsListen, reg, log) })
 	g.Go(func() error {
 		log.Info("listening", "addr", cfg.Listen)
