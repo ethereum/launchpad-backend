@@ -46,8 +46,10 @@ Go 1.26 is required. With `GOTOOLCHAIN=auto` (the default), Go downloads it.
   as numbered SQL files embedded in the binary. Never edit a merged
   migration; add a new one. Keep the schema section of DESIGN.md in step.
 - **Every endpoint that reads the beacon index returns 503 until the first
-  index is built.** Load `Indexer.Current()` once per request and use that one
-  `*Index` throughout.
+  index is built.** The index middleware (`internal/api/index.go`) does this:
+  add the operation to `indexOperations` and read the index with
+  `indexFrom(ctx)`. Never call `Current()` in a handler, so one request
+  always sees one `*Index`.
 - **The double-deposit check (`validator/{pubkeys}/deposits`) must return
   503 unless it has checked every execution block up to a recent execution
   head.** It is served from the beacon state (`validators`,

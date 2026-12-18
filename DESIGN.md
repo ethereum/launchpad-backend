@@ -59,11 +59,11 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | Area | State |
 |---|---|
 | OpenAPI spec (`openapi.yaml`) | Done. Lints clean with Redocly. |
-| HTTP server, routing, request validation | Done. All six handlers are stubs returning 501. |
+| HTTP server, routing, request validation | Done. The deposits and `eth1` handlers are stubs returning 501. |
 | Configuration (flags, env, YAML) | Done. |
 | Beacon state follower (fetch on head, coalesce, RCU swap) | Done. Building the index from a state is a stub. |
-| Beacon index contents and status computation | Not started. |
-| Beacon-backed handlers (4 endpoints) | Not started. |
+| Beacon index contents and status computation | Done for the four beacon-backed handlers. The deposit-gap fields (pending deposit and builder pubkeys, coverage hash, optimistic flag) are not built yet. |
+| Beacon-backed handlers (4 endpoints) | Done: `epoch/latest`, `ethstore/latest`, `validator/{ids}`, `withdrawalCredentials`. |
 | Deposit gap and the double-deposit check | Designed, not started. |
 | Deposit indexer and Postgres | Not started. The subcommand exists and exits with an error. |
 | Deposit signature verification | Not started. |
@@ -163,7 +163,11 @@ conventions in its `info.description` apply everywhere. In brief:
 
 `internal/beacon`:
 
-- `Indexer.Run` subscribes to `head` SSE events, then indexes the current
+- `Indexer.Run` first reads `SLOTS_PER_EPOCH` from the beacon node's
+  `/eth/v1/config/spec`. If it can't (the request fails, or the value is
+  missing or zero), `Run` returns an error and `api` exits, rather than
+  serving wrong epochs.
+- It then subscribes to `head` SSE events, then indexes the current
   head state once at startup.
 - Each head event stores the event and sends a non-blocking wake-up on a
   channel with capacity 1. The worker fetches the state by the event's state
@@ -174,31 +178,47 @@ conventions in its `info.description` apply everywhere. In brief:
 - A new `*Index` is published with `atomic.Pointer.Store`. A failed fetch or
   build is logged and leaves the previous index in place.
 - `Indexer.Current()` returns the latest index, or `nil` before the first
-  one. Handlers must answer `503` while it is `nil`.
-- `BuildIndex` is a stub: it records only the slot and state root.
+  one. The API's index middleware answers `503` while it is `nil` (see
+  [Endpoint implementation notes](#endpoint-implementation-notes)).
+- `BuildIndex` builds everything the four beacon-backed handlers serve (see
+  below). The deposit-gap fields are still to build.
 
-### What to build: the `Index` contents
+### The `Index` contents
 
-An `Index` is immutable after it is published. Copy what we serve out of the
-state, then drop the state so the decoded SSZ can be garbage-collected.
+An `Index` is immutable after it is published. It keeps the state's
+`validators` and `balances` lists and drops the rest of the state, so the
+rest of the decoded SSZ can be garbage-collected. Keeping the decoder's
+`[]*phase0.Validator` avoids copying 2.4M records on every head. Nothing may
+modify them.
 
-Per validator (indexed by validator index):
+Per validator (indexed by validator index), read from those lists:
 
 - `pubkey` (48 bytes) and `withdrawal_credentials` (32 bytes)
 - `balance` (from `state.balances`) and `effective_balance`, in gwei
 - `slashed`
 - `activation_eligibility_epoch`, `activation_epoch`, `exit_epoch` and
   `withdrawable_epoch`
-- `status`, computed when the index is built (see below)
+- `status`, computed on lookup from the index's epoch (see below). It is a
+  pure function of the validator, its balance and the epoch, and a request
+  needs at most 100.
 
-Lookups:
+Lookups (built):
 
 - `pubkey → validator index`, a map with a `[48]byte` key
-- `withdrawal address → []validator index`, sorted ascending, for validators
-  whose credentials start with `0x01` or `0x02` (key: the last 20 bytes)
-- an exact 32-byte credential lookup for
-  `withdrawalCredentials/{32-byte value}`. Either a separate map, or filter
-  the address bucket by the full credential.
+- `withdrawal address → []validator index`, ascending, for validators whose
+  credentials start with `0x01` or `0x02` (key: the last 20 bytes). The
+  address query pages this slice directly.
+- **exact 32-byte credentials** for `withdrawalCredentials/{32-byte value}`:
+  - `0x01`/`0x02`: filter the address bucket by prefix.
+  - Any other prefix: a second map, `credentials → []validator index`, of
+    the validators outside the address map.
+  - Mainnet in December 2026: 2.38M validators in 147,749 address buckets
+    (the largest holds 504k), and only 8,572 with `0x00` credentials in 6,140
+    distinct credentials. A map over every full credential would hold
+    about 157k keys for no benefit.
+
+Lookups for the deposit gap (not built yet):
+
 - **pending deposit pubkeys:** the set of pubkeys in `state.pending_deposits`
   (Electra and later), for the double-deposit check. Together with the
   `pubkey → validator index` map, it answers "has this key been deposited?"
@@ -218,16 +238,20 @@ Lookups:
 
 Aggregates for the landing page:
 
-- `epoch = slot / SLOTS_PER_EPOCH` (32 on both networks; better read from
-  `/eth/v1/config/spec` at startup)
+- `epoch = slot / SLOTS_PER_EPOCH`, with `SLOTS_PER_EPOCH` read from the
+  beacon node's `/eth/v1/config/spec` at startup (see
+  [What exists](#what-exists))
 - active validator count, where "active" means
   `activation_epoch <= epoch < exit_epoch`
 - the sum of active validators' effective balances, in gwei
-- `genesis_time` (a field in the state), for ethstore's `day`
+- `genesis_time` (a field in the state), for ethstore's `day`, which is
+  `floor((now − genesis_time) / 86400)`
 
 **Statuses are not in the SSZ state.** The beacon API derives them, and we
-must derive them the same way, relative to the state's epoch. Follow the
-beacon-API validator status definitions:
+must derive them the same way, relative to the state's epoch. We use
+go-eth2-client's `apiv1.ValidatorToState`, the function the library itself
+uses when it builds validators from a state. It implements the beacon-API
+definitions below:
 
 | Status | Condition |
 |---|---|
@@ -240,8 +264,9 @@ beacon-API validator status definitions:
 | `withdrawal_possible` | `withdrawable_epoch <= epoch`, balance `> 0` |
 | `withdrawal_done` | `withdrawable_epoch <= epoch`, balance `== 0` |
 
-Write a table-driven test for every row. Also check a handful of real
-validators against a beacon node's `/eth/v1/beacon/states/head/validators`.
+`TestStatus` covers every row, at its boundary epochs. Still to do: check a
+handful of real validators against a beacon node's
+`/eth/v1/beacon/states/head/validators`.
 
 **Memory:** a Mainnet state is a few hundred MB of SSZ. During a swap the old
 index (still being read) and the new one coexist. The estimate is a peak of
@@ -256,8 +281,12 @@ validators, 2 cores):
 | Fetch the head state as SSZ from a node on the LAN (341 MB) | 4.5 s (1.2 s to first byte) |
 | Decode the SSZ (`fulu.BeaconState.UnmarshalSSZ`) | 0.3 s (0.7 s cold) |
 | Build the `pubkey → validator index` map | 0.45–0.58 s |
+| `BuildIndex` (pubkey map, credential maps, aggregates) | 1.0–1.1 s |
 
-Heap with the raw bytes, the decoded state and the map was about 1 GB. A head
+Heap with the raw bytes, the decoded state and the map was about 1 GB. After
+`BuildIndex`, with the raw bytes and the rest of the state collected, the heap
+is 699 MiB: one index. `TestBuildIndexFromStateFile` reproduces these numbers
+when `LAUNCHPAD_TEST_STATE` names a Fulu state file. A head
 event to a published index takes about 5.5 s, so near the node the index
 trails the head by at most one slot. Fetch the state as SSZ: JSON is several
 times larger and much slower to encode and parse.
@@ -281,7 +310,7 @@ not worth that complexity.
   4603006's payload) is absent from state 4603006 and present in
   `pending_deposits` at 4603007.
 - **Every index also trails head** by the time it takes to fetch and build it
-  (about one slot near the node; see [Measured](#what-to-build-the-index-contents)).
+  (about one slot near the node; see [Measured](#the-index-contents)).
 
 **Fix.** Check the deposit logs of the execution blocks the indexed state
 does not cover yet, the **gap**, and report a key absent only when the gap
@@ -517,8 +546,9 @@ The Top Up page calls this with the connected wallet's address and no
 `limit` (so 100), and uses the first 50 pubkeys. Each response item is
 `{publickey, validatorindex, valid_signature}`. The handler does this:
 
-1. **Readiness.** Return 503 if no beacon index has been built yet
-   (`Indexer.Current()` is `nil`): step 3 depends on it. Then read
+1. **Readiness.** Return 503 if no beacon index has been built yet: step 3
+   depends on it. The index middleware does this once the operation is in
+   `indexOperations`. Then read
    `deposit_cursor`, which may be cached briefly. If there's no row, the
    schema version is wrong, or `block_ts` is older than the maximum lag,
    return 503.
@@ -632,9 +662,13 @@ error response, which is safe in both cases.
 
 **Every endpoint that reads the beacon index returns `503` while
 `Indexer.Current()` is `nil`.** That is all six, including
-`validator/eth1/{address}`, which reads it for `validatorindex`. A handler
-loads the index once and uses that one `*Index` for the whole request. The
-deposits endpoint loads the gap snapshot instead and uses the index inside it,
+`validator/eth1/{address}`, which reads it for `validatorindex`. A strict
+middleware (`internal/api/index.go`) handles this for every operation listed
+in `indexOperations`. It loads the index once per request and puts it in the
+request context, where the handler reads it with `indexFrom(ctx)`, or it
+answers 503 without calling the handler. Today it lists the four
+beacon-backed operations; `validator/eth1/{address}` joins when it is
+built. The deposits endpoint loads the gap snapshot instead and uses the index inside it,
 and returns 503 under the gap rules (see [Safety: freshness](#safety-freshness)).
 Applying an index staleness rule (`max-index-lag`) to the other
 beacon-backed endpoints is reasonable but not required.
@@ -847,15 +881,14 @@ Suggested order, one commit (or PR) each:
    (see [CI and releases](#ci-and-releases)), fixing whatever golangci-lint
    finds in the existing code. Do this first, so every later change is
    checked.
-1. **Index contents.** Fill in `BuildIndex`: per-validator fields, lookups
-   (including pending deposit and builder pubkeys, and the coverage hash),
-   aggregates and the status table. Write a table-driven status test.
-   Measure memory and build time against a Mainnet beacon node.
-2. **Beacon-backed handlers.** `epoch/latest`, `ethstore/latest` (APR),
-   `validator/{ids}` and `withdrawalCredentials`, with 503 before the first
-   index.
-2a. **Deposit gap and the deposits endpoint.** `execution-url` for `api`, the
-   gap walk and refresh, and `validator/{pubkeys}/deposits` with the gap 503
+1. **Index contents.** Done, except the deposit-gap fields, which move to
+   2a. Still to do: compare statuses with a beacon node's.
+2. **Beacon-backed handlers.** Done: `epoch/latest`, `ethstore/latest`
+   (APR), `validator/{ids}` and `withdrawalCredentials`, with 503 before the
+   first index.
+2a. **Deposit gap and the deposits endpoint.** The index's pending deposit
+   and builder pubkeys, coverage hash and optimistic flag. `execution-url`
+   for `api`, the gap walk and refresh, and `validator/{pubkeys}/deposits` with the gap 503
    (see [Deposit gap](#deposit-gap-the-double-deposit-check)). Include the
    tests listed there, and a check against the Hoodi case.
 3. **Postgres and migrations.** Add `internal/store`, `database-url`, `network`, the

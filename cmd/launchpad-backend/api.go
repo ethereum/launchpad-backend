@@ -27,11 +27,11 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
 	}
 	bc, ok := client.(beacon.Client)
 	if !ok {
-		return errors.New("beacon client does not support states and events")
+		return errors.New("beacon client does not support states, events and spec")
 	}
 	indexer := beacon.NewIndexer(bc, cfg.StateTimeout, log.With("component", "beacon"))
 
-	handler, err := api.NewHandler(api.NewServer(indexer), log.With("component", "api"))
+	handler, err := api.NewHandler(api.NewServer(), indexer, log.With("component", "api"))
 	if err != nil {
 		return err
 	}

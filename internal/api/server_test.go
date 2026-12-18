@@ -3,12 +3,15 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/ethereum/launchpad-backend/internal/beacon"
 )
 
 const (
@@ -67,38 +70,90 @@ func do(t *testing.T, h http.Handler, path string) (int, ErrorEnvelope) {
 	return rr.Code, env
 }
 
-func TestRoutesReachTheirStubs(t *testing.T) {
-	tests := []struct {
-		path string
-		want string
-	}{
-		{"/api/v1/epoch/latest", "GetLatestEpoch"},
-		{"/api/v1/ethstore/latest", "GetLatestEthstore"},
-		{"/api/v1/validator/123456", "GetValidators"},
-		{"/api/v1/validator/1,2," + testPubkey, "GetValidators"},
-		{"/api/v1/validator/" + testPubkey + "/deposits", "GetValidatorDeposits"},
-		{"/api/v1/validator/eth1/" + testAddress, "GetValidatorsByDepositor"},
-		{"/api/v1/validator/withdrawalCredentials/" + testAddress + "?limit=100&offset=200", "GetValidatorsByWithdrawalCredentials"},
-	}
-	for _, tt := range tests {
+// noIndex is an IndexSource before the first index is built.
+type noIndex struct{}
+
+func (noIndex) Current() *beacon.Index { return nil }
+
+var routes = []struct {
+	path     string
+	want     string
+	useIndex bool
+}{
+	{"/api/v1/epoch/latest", "GetLatestEpoch", true},
+	{"/api/v1/ethstore/latest", "GetLatestEthstore", true},
+	{"/api/v1/validator/123456", "GetValidators", true},
+	{"/api/v1/validator/1,2," + testPubkey, "GetValidators", true},
+	{"/api/v1/validator/" + testPubkey + "/deposits", "GetValidatorDeposits", false},
+	{"/api/v1/validator/eth1/" + testAddress, "GetValidatorsByDepositor", false},
+	{"/api/v1/validator/withdrawalCredentials/" + testAddress + "?limit=100&offset=200", "GetValidatorsByWithdrawalCredentials", true},
+}
+
+// TestRoutes checks that each path reaches its operation: the
+// beacon-backed ones answer 200 and the stubs 501.
+func TestRoutes(t *testing.T) {
+	index := staticIndex{testIndex(t)}
+	for _, tt := range routes {
 		t.Run(tt.want, func(t *testing.T) {
-			rec := &recorder{Server: NewServer(nil)}
-			code, env := do(t, newHandler(t, rec), tt.path)
+			rec := &recorder{Server: NewServer()}
+			code, _ := do(t, newHandler(t, rec, index), tt.path)
 			if rec.called != tt.want {
 				t.Errorf("%s routed to %q, want %q", tt.path, rec.called, tt.want)
 			}
-			if code != http.StatusNotImplemented {
-				t.Errorf("status %d, want 501", code)
+			want := http.StatusOK
+			if !tt.useIndex {
+				want = http.StatusNotImplemented
 			}
-			if env.Status != "ERROR: not implemented" || env.Data != nil {
+			if code != want {
+				t.Errorf("status %d, want %d", code, want)
+			}
+		})
+	}
+}
+
+// TestIndexNotReady checks that, before the first index, the middleware
+// answers 503 for the operations that read it without calling them, and
+// leaves the others alone.
+func TestIndexNotReady(t *testing.T) {
+	for _, tt := range routes {
+		t.Run(tt.want, func(t *testing.T) {
+			rec := &recorder{Server: NewServer()}
+			code, env := do(t, newHandler(t, rec, noIndex{}), tt.path)
+			if !tt.useIndex {
+				if code != http.StatusNotImplemented || rec.called != tt.want {
+					t.Errorf("stub got %d, called %q", code, rec.called)
+				}
+				return
+			}
+			if code != http.StatusServiceUnavailable {
+				t.Errorf("status %d, want 503", code)
+			}
+			if rec.called != "" {
+				t.Errorf("%s was called with no index", rec.called)
+			}
+			if env.Status != "ERROR: beacon index not ready" || env.Data != nil {
 				t.Errorf("envelope %+v", env)
 			}
 		})
 	}
 }
 
+// TestIndexOperationsMatchRoutes keeps indexOperations in step with the
+// operations that read the index.
+func TestIndexOperationsMatchRoutes(t *testing.T) {
+	want := map[string]bool{}
+	for _, r := range routes {
+		if r.useIndex {
+			want[r.want] = true
+		}
+	}
+	if fmt.Sprint(want) != fmt.Sprint(indexOperations) {
+		t.Errorf("indexOperations %v, want %v", indexOperations, want)
+	}
+}
+
 func TestErrorsUseEnvelope(t *testing.T) {
-	h := newHandler(t, NewServer(nil))
+	h := newHandler(t, NewServer(), noIndex{})
 	tests := []struct {
 		path string
 		code int
@@ -117,9 +172,9 @@ func TestErrorsUseEnvelope(t *testing.T) {
 	}
 }
 
-func newHandler(t *testing.T, s StrictServerInterface) http.Handler {
+func newHandler(t *testing.T, s StrictServerInterface, index IndexSource) http.Handler {
 	t.Helper()
-	h, err := NewHandler(s, slog.New(slog.DiscardHandler))
+	h, err := NewHandler(s, index, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,6 +190,7 @@ func repeat(item string, n int) string {
 }
 
 func TestRequestValidation(t *testing.T) {
+	index := staticIndex{testIndex(t)}
 	bareUpperPubkey := strings.ToUpper(strings.TrimPrefix(testPubkey, "0x"))
 	credentials := "0x010000000000000000000000" + strings.TrimPrefix(testAddress, "0x")
 	tests := []struct {
@@ -173,10 +229,10 @@ func TestRequestValidation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rec := &recorder{Server: NewServer(nil)}
-			code, env := do(t, newHandler(t, rec), tt.path)
+			rec := &recorder{Server: NewServer()}
+			code, env := do(t, newHandler(t, rec, index), tt.path)
 			if tt.valid {
-				if code != http.StatusNotImplemented || rec.called == "" {
+				if code == http.StatusBadRequest || rec.called == "" {
 					t.Errorf("valid request rejected: %d %s", code, env.Status)
 				}
 				return
