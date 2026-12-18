@@ -214,6 +214,8 @@ func (i *Indexer) update(ctx context.Context) {
 	i.log.Info("indexed beacon state",
 		"slot", idx.Slot,
 		"state", stateID,
+		"coverage", fmt.Sprintf("%#x", idx.CoverageHash),
+		"pending_deposits", len(idx.pendingDeposits),
 		"fetch", fetched.Round(time.Millisecond),
 		"total", time.Since(start).Round(time.Millisecond))
 }

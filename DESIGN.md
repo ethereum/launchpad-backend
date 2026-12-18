@@ -62,7 +62,7 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | HTTP server, routing, request validation | Done. The deposits handler is a stub returning 501. |
 | Configuration (flags, env, YAML) | Done. |
 | Beacon state follower (fetch on head, coalesce, RCU swap) | Done. Building the index from a state is a stub. |
-| Beacon index contents and status computation | Done for the four beacon-backed handlers. The deposit-gap fields (pending deposit and builder pubkeys, coverage hash, optimistic flag) are not built yet. |
+| Beacon index contents and status computation | Done, including the deposit-gap fields (coverage hash, pending deposit and builder pubkeys, optimistic flag). The coverage hash was checked against a Mainnet (Fulu) block; Gloas is covered by unit tests only. |
 | Beacon-backed handlers (4 endpoints) | Done: `epoch/latest`, `ethstore/latest`, `validator/{ids}`, `withdrawalCredentials`. |
 | Deposit gap and the double-deposit check | Designed, not started. |
 | Deposit indexer and Postgres | Done: `internal/store` (goose migrations, cursor, rewind, indexer lock), `internal/depositindexer` (backfill, follow, reorgs, branch checks), network presets, and Postgres in `docker-compose.example.yaml`. Run against a Mainnet archive node (reth); a full backfill takes a few hours. |
@@ -182,7 +182,8 @@ conventions in its `info.description` apply everywhere. In brief:
   one. The API's index middleware answers `503` while it is `nil` (see
   [Endpoint implementation notes](#endpoint-implementation-notes)).
 - `BuildIndex` builds everything the four beacon-backed handlers serve (see
-  below). The deposit-gap fields are still to build.
+  below), and the deposit-gap fields: coverage hash, pending deposit and
+  builder pubkeys (`Index.Deposited`).
 
 ### The `Index` contents
 
@@ -218,7 +219,7 @@ Lookups (built):
     distinct credentials. A map over every full credential would hold
     about 157k keys for no benefit.
 
-Lookups for the deposit gap (not built yet):
+Lookups for the deposit gap (built). Before Electra there is no coverage hash, so the deposits endpoint answers 503:
 
 - **pending deposit pubkeys:** the set of pubkeys in `state.pending_deposits`
   (Electra and later), for the double-deposit check. Together with the
@@ -941,13 +942,13 @@ Suggested order, one commit (or PR) each:
 0. **CI.** Done: `.github/workflows/ci.yml` and `.golangci.yml` (see
    [CI and releases](#ci-and-releases)). Releases: done,
    `.github/workflows/release.yml`.
-1. **Index contents.** Done, except the deposit-gap fields, which move to
-   2a. Still to do: compare statuses with a beacon node's.
+1. **Index contents.** Done. Still to do: compare statuses with a beacon node's.
 2. **Beacon-backed handlers.** Done: `epoch/latest`, `ethstore/latest`
    (APR), `validator/{ids}` and `withdrawalCredentials`, with 503 before the
    first index.
-2a. **Deposit gap and the deposits endpoint.** The index's pending deposit
-   and builder pubkeys, coverage hash and optimistic flag. `execution-url`
+2a. **Deposit gap and the deposits endpoint.** The index fields are done
+   (pending deposit and builder pubkeys, coverage hash, optimistic flag).
+   Still to do: a shared execution client (`internal/execution`), `execution-url`
    for `api`, the gap walk and refresh, and `validator/{pubkeys}/deposits` with the gap 503
    (see [Deposit gap](#deposit-gap-the-double-deposit-check)). Include the
    tests listed there, and a check against the Hoodi case.

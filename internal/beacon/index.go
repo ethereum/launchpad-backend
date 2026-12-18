@@ -14,6 +14,8 @@ import (
 
 	apiv1 "github.com/attestantio/go-eth2-client/api/v1"
 	"github.com/attestantio/go-eth2-client/spec"
+	"github.com/attestantio/go-eth2-client/spec/deneb"
+	"github.com/attestantio/go-eth2-client/spec/electra"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 )
 
@@ -59,6 +61,13 @@ type Index struct {
 	// payload as not yet verified. Set by the Indexer.
 	Optimistic bool
 
+	// CoverageHash is the execution block hash up to which the state has
+	// applied every execution request, deposits included: where the
+	// deposit gap starts. HasCoverage is false before Electra, when
+	// deposits reached the state another way, and the gap can't be used.
+	CoverageHash phase0.Hash32
+	HasCoverage  bool
+
 	// ActiveValidators is the number of validators active at Epoch.
 	ActiveValidators uint64
 	// ActiveEffectiveBalance is the sum of active validators' effective
@@ -76,6 +85,11 @@ type Index struct {
 	// prefixes), keyed by the full credentials, in ascending index order.
 	// There are few of them: about 8,600 on Mainnet in December 2026.
 	byOtherCredentials map[[32]byte][]phase0.ValidatorIndex
+
+	// pendingDeposits holds the pubkeys in pending_deposits (Electra and
+	// later); builders those in the builder registry (Gloas).
+	pendingDeposits map[phase0.BLSPubKey]struct{}
+	builders        map[phase0.BLSPubKey]struct{}
 }
 
 // BuildIndex builds an Index from a beacon state. slotsPerEpoch is the
@@ -115,6 +129,9 @@ func BuildIndex(state *spec.VersionedBeaconState, stateRoot phase0.Root, slotsPe
 		byAddress:          make(map[Address][]phase0.ValidatorIndex),
 		byOtherCredentials: make(map[[32]byte][]phase0.ValidatorIndex),
 	}
+	if err := idx.addDeposits(state); err != nil {
+		return nil, err
+	}
 	for i, v := range validators {
 		if v == nil {
 			return nil, fmt.Errorf("state validator %d is nil", i)
@@ -138,6 +155,60 @@ func BuildIndex(state *spec.VersionedBeaconState, stateRoot phase0.Root, slotsPe
 		}
 	}
 	return idx, nil
+}
+
+// addDeposits records the state's coverage hash, pending deposits and
+// builders.
+func (x *Index) addDeposits(state *spec.VersionedBeaconState) error {
+	var pending []*electra.PendingDeposit
+	var header *deneb.ExecutionPayloadHeader
+	switch state.Version {
+	case spec.DataVersionElectra:
+		pending, header = state.Electra.PendingDeposits, state.Electra.LatestExecutionPayloadHeader
+	case spec.DataVersionFulu:
+		pending, header = state.Fulu.PendingDeposits, state.Fulu.LatestExecutionPayloadHeader
+	case spec.DataVersionGloas:
+		// Under Gloas a payload's requests are applied by the next beacon
+		// block, so the coverage is latest_block_hash: the last payload a
+		// block built on. latest_execution_payload_bid is the current
+		// block's payload, whose requests are not applied yet.
+		pending = state.Gloas.PendingDeposits
+		x.CoverageHash, x.HasCoverage = state.Gloas.LatestBlockHash, true
+		x.builders = make(map[phase0.BLSPubKey]struct{}, len(state.Gloas.Builders))
+		for i, b := range state.Gloas.Builders {
+			if b == nil {
+				return fmt.Errorf("state builder %d is nil", i)
+			}
+			x.builders[b.PublicKey] = struct{}{}
+		}
+	default:
+		return nil // before Electra: no coverage, so no deposit gap
+	}
+	if header != nil {
+		x.CoverageHash, x.HasCoverage = header.BlockHash, true
+	}
+	x.pendingDeposits = make(map[phase0.BLSPubKey]struct{}, len(pending))
+	for i, d := range pending {
+		if d == nil {
+			return fmt.Errorf("state pending deposit %d is nil", i)
+		}
+		x.pendingDeposits[d.Pubkey] = struct{}{}
+	}
+	return nil
+}
+
+// Deposited reports whether pk has reached the state: as a validator, in
+// pending_deposits, or as a builder. A deposit in a block the state doesn't
+// cover yet is not seen here: see the deposit gap.
+func (x *Index) Deposited(pk phase0.BLSPubKey) bool {
+	if _, ok := x.byPubkey[pk]; ok {
+		return true
+	}
+	if _, ok := x.pendingDeposits[pk]; ok {
+		return true
+	}
+	_, ok := x.builders[pk]
+	return ok
 }
 
 // Validator returns the validator at index i, if there is one.
