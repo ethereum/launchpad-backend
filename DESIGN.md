@@ -70,7 +70,7 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | Deposit-backed handler (`validator/eth1/{address}`) | Done: `internal/api/deposits.go`, with the schema, chain and cursor freshness 503s. |
 | CI (GitHub Actions, golangci-lint) | Done: `.github/workflows/ci.yml` and `.golangci.yml`. Releases not started. |
 | Container image and ghcr releases | `Dockerfile` and `docker-compose.example.yaml` done and run against Mainnet. Release workflow and ghcr publishing not started. |
-| CORS, health checks, Prometheus metrics | Not started. |
+| CORS, health checks, Prometheus metrics | CORS done (`internal/api/cors.go`). Health checks and metrics not started. |
 | Tested against a real beacon or execution node | Yes: the beacon handlers and the deposit indexer, on Mainnet, through Compose. |
 
 ## Architecture
@@ -825,7 +825,7 @@ with the work that needs them.
 | `max-gap-blocks` | api | `64` | Most execution blocks the deposit gap walk follows before it gives up and marks the gap invalid. |
 | `execution-poll` | api | `2s` | How often `api` polls the execution head to refresh the deposit gap. |
 | `max-deposit-lag` | api | `10m` | **Existing.** How old the deposit cursor's block may be before `eth1/{address}` returns 503. |
-| `cors-origins` | api | `*` | Allowed origins. The data is public, so `*` is the default. |
+| `cors-origins` | api | `*` | **Existing.** Allowed origins, comma-separated in `LAUNCHPAD_CORS_ORIGINS`. The data is public, so `*` is the default. Every response carries the header, errors included; preflights are answered without reaching the API. |
 | `execution-url` | both | — (required) | **Existing** for `deposit-indexer`. Execution node JSON-RPC URL (HTTP or WebSocket). For `api`, it feeds the deposit gap and should be the execution node paired with `beacon-url`. |
 | `confirmations` | deposit-indexer | `12` | **Existing.** Blocks to stay behind head. |
 | `execution-header` | deposit-indexer | none | **Existing.** Extra `"Name: value"` headers for the execution node, like `beacon-header`. A credential. |

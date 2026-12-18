@@ -60,7 +60,7 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
 	}
 	srv := &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           handler,
+		Handler:           api.CORS(cfg.CORSOrigins)(handler),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

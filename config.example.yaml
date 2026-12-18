@@ -28,6 +28,7 @@ beacon-header: []
 # database-url: ""
 # database-max-conns: 2 # api default; deposit-indexer's is 4
 max-deposit-lag: 10m # oldest deposit index validator/eth1/{address} serves
+cors-origins: ["*"] # origins browsers may call the API from; "*" for any
 
 # deposit-indexer
 network: "" # mainnet or hoodi (required unless beacon-url is set)
