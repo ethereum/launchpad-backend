@@ -52,7 +52,7 @@ func TestDefaults(t *testing.T) {
 	}
 	if cfg.Listen != ":8080" || cfg.BeaconURL != "http://localhost:5052" || cfg.StateTimeout != 2*time.Minute || cfg.LogLevel != "info" ||
 		cfg.DatabaseURL != "postgres://api@db/launchpad" || cfg.DatabaseMaxConns != 2 || cfg.MaxDepositLag != 10*time.Minute ||
-		fmt.Sprint(cfg.CORSOrigins) != "[*]" {
+		fmt.Sprint(cfg.CORSOrigins) != "[*]" || cfg.MaxIndexLag != 4 {
 		t.Errorf("defaults: %+v", cfg)
 	}
 }

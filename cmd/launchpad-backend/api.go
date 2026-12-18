@@ -24,7 +24,9 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
 	if err != nil {
 		return err
 	}
-	client, err := dialBeacon(ctx, cfg.BeaconURL, headers, cfg.StateTimeout)
+	// The beacon node may be down at startup: the indexer retries, and the
+	// API stays not ready until it has a state.
+	client, err := dialBeacon(ctx, cfg.BeaconURL, headers, cfg.StateTimeout, true)
 	if err != nil {
 		return err
 	}
@@ -58,9 +60,16 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
 	if err != nil {
 		return err
 	}
+	// The health endpoints aren't in the spec, so they sit beside the
+	// spec-validated API router rather than in it.
+	mux := http.NewServeMux()
+	health := api.Health(indexer, cfg.MaxIndexLag)
+	mux.Handle("GET /healthz", health)
+	mux.Handle("GET /readyz", health)
+	mux.Handle("/", handler)
 	srv := &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           api.CORS(cfg.CORSOrigins)(handler),
+		Handler:           api.CORS(cfg.CORSOrigins)(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -84,8 +93,9 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
 }
 
 // dialBeacon connects to a beacon node's REST API. timeout bounds each
-// request.
-func dialBeacon(ctx context.Context, url string, headers map[string]string, timeout time.Duration) (eth2client.Service, error) {
+// request. With delayedStart, it succeeds even if the node is unreachable,
+// and requests fail until the node is up.
+func dialBeacon(ctx context.Context, url string, headers map[string]string, timeout time.Duration, delayedStart bool) (eth2client.Service, error) {
 	client, err := eth2http.New(ctx,
 		eth2http.WithAddress(url),
 		eth2http.WithExtraHeaders(headers),
@@ -95,6 +105,7 @@ func dialBeacon(ctx context.Context, url string, headers map[string]string, time
 		eth2http.WithHTTPClient(newHTTPClient(timeout)),
 		eth2http.WithTimeout(timeout),
 		eth2http.WithLogLevel(zerolog.WarnLevel),
+		eth2http.WithAllowDelayedStart(delayedStart),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("connect to beacon node: %w", err)

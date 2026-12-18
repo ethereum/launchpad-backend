@@ -101,7 +101,7 @@ func beaconChain(ctx context.Context, cfg depositIndexerConfig) (network.Chain, 
 	// Stop the client's background work once the reads are done.
 	ctx, cancel := context.WithTimeout(ctx, beaconTimeout)
 	defer cancel()
-	client, err := dialBeacon(ctx, cfg.BeaconURL, headers, beaconTimeout)
+	client, err := dialBeacon(ctx, cfg.BeaconURL, headers, beaconTimeout, false)
 	if err != nil {
 		return network.Chain{}, err
 	}

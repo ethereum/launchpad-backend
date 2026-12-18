@@ -70,7 +70,7 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | Deposit-backed handler (`validator/eth1/{address}`) | Done: `internal/api/deposits.go`, with the schema, chain and cursor freshness 503s. |
 | CI (GitHub Actions, golangci-lint) | Done: `.github/workflows/ci.yml` and `.golangci.yml`. Releases not started. |
 | Container image and ghcr releases | `Dockerfile` and `docker-compose.example.yaml` done and run against Mainnet. Release workflow and ghcr publishing not started. |
-| CORS, health checks, Prometheus metrics | CORS done (`internal/api/cors.go`). Health checks and metrics not started. |
+| CORS, health checks, Prometheus metrics | CORS and health checks done (`internal/api/cors.go`, `internal/api/health.go`). Metrics not started. |
 | Tested against a real beacon or execution node | Yes: the beacon handlers and the deposit indexer, on Mainnet, through Compose. |
 
 ## Architecture
@@ -738,9 +738,13 @@ beside the API:
   validation middleware rejects routes the spec doesn't define), or add a
   `Skipper` for them.
 - **The beacon node may be down at startup.** `api` keeps running and stays
-  not-ready until it can fetch a state, instead of exiting. Today it exits
-  if the beacon node is unreachable at startup; go-eth2-client's
-  `WithAllowDelayedStart` is the likely fix.
+  not-ready until it can fetch a state, instead of exiting: go-eth2-client's
+  `WithAllowDelayedStart`, and the indexer retries reading the spec every
+  5s. A spec without `SLOTS_PER_EPOCH` or a slot duration
+  (`SLOT_DURATION_MS`, else `SECONDS_PER_SLOT`) is still fatal.
+- **Built:** `internal/api/health.go`, mounted beside the API router. The
+  body is `{"ready": bool, "reason": "..."}`. An index is optimistic when
+  its head event said so, or the state response's metadata does.
 
 ## Metrics
 
@@ -820,7 +824,7 @@ with the work that needs them.
 | `beacon-url` | both | `api`: `http://localhost:5052`; `deposit-indexer`: none | **Existing.** For `deposit-indexer`, optional: the network's chain ID, deposit contract and genesis fork version are read from it at startup and checked (see [Source](#source)). |
 | `state-timeout` | api | `2m` | **Existing.** |
 | `beacon-header` | both | none | **Existing.** Extra `"Name: value"` headers for beacon node requests, e.g. an API key. Repeatable; comma-separated in `LAUNCHPAD_BEACON_HEADER`. A credential: errors never quote it and it is never logged. |
-| `max-index-lag` | api | `4` | Slots the beacon index may trail the wall clock before `/readyz` returns 503. Set it from measurements near the production node. |
+| `max-index-lag` | api | `4` | **Existing.** Slots the beacon index may trail the wall clock before `/readyz` returns 503. Set it from measurements near the production node. |
 | `max-gap-age` | api | `36s` | How old the deposit gap's execution head may be before the deposits endpoint returns 503. Three slots, so one or two missed slots don't trip it. |
 | `max-gap-blocks` | api | `64` | Most execution blocks the deposit gap walk follows before it gives up and marks the gap invalid. |
 | `execution-poll` | api | `2s` | How often `api` polls the execution head to refresh the deposit gap. |

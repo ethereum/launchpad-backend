@@ -254,3 +254,29 @@ func TestBuildIndexFromStateFile(t *testing.T) {
 	t.Logf("decode %s, build %s, heap after GC %d MiB", decoded.Round(time.Millisecond), built.Round(time.Millisecond), ms.HeapAlloc>>20)
 	runtime.KeepAlive(idx)
 }
+
+func TestSlotsBehind(t *testing.T) {
+	genesis := time.Unix(1_600_000_000, 0)
+	x := &Index{Slot: 100, GenesisTime: genesis, SlotDuration: 12 * time.Second}
+	at := func(slot int64, extra time.Duration) time.Time {
+		return genesis.Add(time.Duration(slot)*12*time.Second + extra)
+	}
+	tests := []struct {
+		name string
+		now  time.Time
+		want uint64
+	}{
+		{"same slot", at(100, 11*time.Second), 0},
+		{"ahead of the clock", at(99, 0), 0},
+		{"behind", at(103, time.Second), 3},
+		{"before genesis", genesis.Add(-time.Hour), 0},
+	}
+	for _, tt := range tests {
+		if got := x.SlotsBehind(tt.now); got != tt.want {
+			t.Errorf("%s: %d, want %d", tt.name, got, tt.want)
+		}
+	}
+	if got := (&Index{Slot: 1, GenesisTime: genesis}).SlotsBehind(at(50, 0)); got != 0 {
+		t.Errorf("no slot duration: %d, want 0", got)
+	}
+}
