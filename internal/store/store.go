@@ -359,6 +359,17 @@ func (s *Store) DepositsBySender(ctx context.Context, from [20]byte, limit, offs
 	return out, nil
 }
 
+// Analyze refreshes the query planner's statistics for the deposits table.
+// It needs the table's owner, the indexer's user.
+func (w *Writer) Analyze(ctx context.Context) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, err := w.conn.Exec(ctx, `ANALYZE deposits`); err != nil {
+		return fmt.Errorf("analyze deposits: %w", err)
+	}
+	return nil
+}
+
 // Writer is the one indexer allowed to write: its database session holds
 // the indexer lock, and every write goes through that session. If the
 // session ends, the lock goes with it and the writer's next write fails, so

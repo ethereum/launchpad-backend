@@ -593,7 +593,9 @@ The Top Up page calls this with the connected wallet's address and no
 4. **Respond** `200` with the rows in query order. No rows means
    `data: []`: an address that made no deposits, or an offset past the end.
 
-Run `ANALYZE deposits` once the backfill finishes. The table is append-only
+The indexer runs `ANALYZE deposits` once each time it starts and catches
+up, so the planner's statistics cover a fresh backfill before autovacuum
+gets to it. The table is append-only
 apart from rewinds, so autovacuum keeps the visibility map current enough for
 index-only scans.
 

@@ -11,7 +11,8 @@ beacon node, an execution node and Postgres.
 
 ```sh
 go build ./cmd/launchpad-backend
-./launchpad-backend api --beacon-url http://localhost:5052
+./launchpad-backend api --beacon-url http://localhost:5052 \
+    --database-url postgres://api@localhost:5432/launchpad
 ./launchpad-backend deposit-indexer --network mainnet \
     --database-url postgres://indexer@localhost:5432/launchpad --execution-url http://localhost:8545
 ```

@@ -410,6 +410,9 @@ func TestTwoConnectionsAreEnoughForTheIndexer(t *testing.T) {
 	if err := w.CommitRange(ctx, nil, []Deposit{dep(1, 0, 1, 1, true)}, cursorAt(1)); err != nil {
 		t.Fatal(err)
 	}
+	if err := w.Analyze(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.Cursor(ctx); err != nil {
 		t.Fatal(err)
 	}

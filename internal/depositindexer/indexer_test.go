@@ -174,8 +174,14 @@ func (c *fakeChain) Senders(_ context.Context, txs [][32]byte) ([][20]byte, erro
 
 // fakeStore keeps rows like the real one: first (sender, pubkey) wins.
 type fakeStore struct {
-	cursor *store.Cursor
-	rows   []store.Deposit
+	cursor   *store.Cursor
+	rows     []store.Deposit
+	analyzed int // Analyze calls
+}
+
+func (s *fakeStore) Analyze(context.Context) error {
+	s.analyzed++
+	return nil
 }
 
 func (s *fakeStore) Cursor(context.Context) (*store.Cursor, error) {
@@ -280,7 +286,20 @@ func TestBackfillKeepsFirstDepositsUpToConfirmations(t *testing.T) {
 	c.addDeposit(t, start+41, invalidDeposit, 0xaa)
 	c.addDeposit(t, start+99, validDeposit, 0xcc) // within confirmations: not yet
 	st := &fakeStore{}
-	steps(t, testIndexer(c, st, 10))
+	x := testIndexer(c, st, 10)
+	steps(t, x)
+	if st.analyzed != 1 {
+		t.Errorf("analyzed %d times after the backfill, want 1", st.analyzed)
+	}
+	// Idle steps at the head don't analyze again.
+	for range 3 {
+		if _, err := x.step(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st.analyzed != 1 {
+		t.Errorf("analyzed %d times when idle, want 1", st.analyzed)
+	}
 
 	want := []got{{start + 5, 0xaa, "8f11", true}, {start + 5, 0xbb, "8f11", true}, {start + 41, 0xaa, "b6ad", false}}
 	if fmt.Sprint(summarize(st.rows)) != fmt.Sprint(want) {
