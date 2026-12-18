@@ -9,6 +9,7 @@
 
 # Shared by all subcommands.
 log-level: info # debug, info, warn or error
+metrics-listen: ":9090" # Prometheus /metrics; keep it private. "" disables it
 
 # api
 listen: ":8080"

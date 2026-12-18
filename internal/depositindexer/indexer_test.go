@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/ethereum/go-ethereum/accounts/abi"
 
 	"github.com/ethereum/launchpad-backend/internal/network"
@@ -201,22 +203,24 @@ func (s *fakeStore) moved(from *store.Cursor) bool {
 	return *from != *s.cursor
 }
 
-func (s *fakeStore) CommitRange(_ context.Context, from *store.Cursor, ds []store.Deposit, to store.Cursor) error {
+func (s *fakeStore) CommitRange(_ context.Context, from *store.Cursor, ds []store.Deposit, to store.Cursor) (int, error) {
 	if s.moved(from) {
-		return store.ErrCursorMoved
+		return 0, store.ErrCursorMoved
 	}
+	inserted := 0
 	for _, d := range ds {
 		if !slices.ContainsFunc(s.rows, func(r store.Deposit) bool {
 			return (r.From == d.From && r.Pubkey == d.Pubkey) || (r.BlockNumber == d.BlockNumber && r.LogIndex == d.LogIndex)
 		}) {
 			s.rows = append(s.rows, d)
+			inserted++
 		}
 	}
 	slices.SortFunc(s.rows, func(a, b store.Deposit) int {
 		return cmp.Or(cmp.Compare(a.BlockNumber, b.BlockNumber), cmp.Compare(a.LogIndex, b.LogIndex))
 	})
 	s.cursor = &to
-	return nil
+	return inserted, nil
 }
 
 func (s *fakeStore) Rewind(_ context.Context, from, to store.Cursor) error {
@@ -300,6 +304,19 @@ func TestBackfillKeepsFirstDepositsUpToConfirmations(t *testing.T) {
 	if st.analyzed != 1 {
 		t.Errorf("analyzed %d times when idle, want 1", st.analyzed)
 	}
+	// Metrics: 3 rows inserted, cursor at start+98 with head start+100.
+	if got := testutil.ToFloat64(x.metrics.indexed); got != 3 {
+		t.Errorf("indexed metric %v, want 3", got)
+	}
+	if got := testutil.ToFloat64(x.metrics.cursorBlock); got != float64(start+98) {
+		t.Errorf("cursor block metric %v, want %d", got, start+98)
+	}
+	if got := testutil.ToFloat64(x.metrics.headLag); got != 2 {
+		t.Errorf("head lag metric %v, want 2", got)
+	}
+	if n := testutil.CollectAndCount(cursorAgeCollector{x.metrics, time.Now}); n != 1 {
+		t.Errorf("%d cursor age series, want 1", n)
+	}
 
 	want := []got{{start + 5, 0xaa, "8f11", true}, {start + 5, 0xbb, "8f11", true}, {start + 41, 0xaa, "b6ad", false}}
 	if fmt.Sprint(summarize(st.rows)) != fmt.Sprint(want) {
@@ -337,7 +354,11 @@ func TestReorgRewindsAndReindexes(t *testing.T) {
 	// another sender instead.
 	c.reorg(start + 44)
 	c.addDeposit(t, start+46, validDeposit, 0xcc)
-	steps(t, testIndexer(c, st, 100))
+	x := testIndexer(c, st, 100)
+	steps(t, x)
+	if got := testutil.ToFloat64(x.metrics.rewinds); got != 1 {
+		t.Errorf("rewinds metric %v, want 1", got)
+	}
 
 	want := []got{{start + 10, 0xaa, "8f11", true}, {start + 46, 0xcc, "8f11", true}}
 	if fmt.Sprint(summarize(st.rows)) != fmt.Sprint(want) {
@@ -406,9 +427,13 @@ func TestLogsErrorHalvesTheRange(t *testing.T) {
 	c.failLogsAbove = 16
 	c.addDeposit(t, start+77, validDeposit, 0xaa)
 	st := &fakeStore{}
-	steps(t, testIndexer(c, st, 64))
+	x := testIndexer(c, st, 64)
+	steps(t, x)
 	if len(st.rows) != 1 || st.cursor.BlockNumber != start+98 {
 		t.Fatalf("rows %v cursor %+v", summarize(st.rows), st.cursor)
+	}
+	if got := testutil.ToFloat64(x.metrics.rpcErrors.WithLabelValues("eth_getLogs")); got < 1 {
+		t.Errorf("eth_getLogs errors metric %v, want at least 1", got)
 	}
 	for _, r := range c.logCalls[4:] {
 		if r[1]-r[0]+1 > 32 {

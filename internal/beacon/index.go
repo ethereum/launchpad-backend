@@ -260,3 +260,6 @@ func (x *Index) SlotsBehind(now time.Time) uint64 {
 	}
 	return wall - uint64(x.Slot)
 }
+
+// ValidatorCount is the number of validators in the indexed state.
+func (x *Index) ValidatorCount() int { return len(x.validators) }

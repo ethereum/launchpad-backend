@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/attestantio/go-eth2-client/api"
 	apiv1 "github.com/attestantio/go-eth2-client/api/v1"
 	"github.com/attestantio/go-eth2-client/spec"
@@ -269,3 +272,66 @@ func TestRunFailsWithoutSlotsPerEpoch(t *testing.T) {
 		})
 	}
 }
+
+func TestIndexMetrics(t *testing.T) {
+	f := &fakeClient{}
+	idx := start(t, f)
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(idx.Collectors()...)
+	waitFor(t, "first index", slotIs(idx, 1))
+
+	if got := testutil.ToFloat64(idx.metrics.failures); got != 0 {
+		t.Errorf("failures %v before any failure", got)
+	}
+	f.mu.Lock()
+	f.fail = true
+	f.mu.Unlock()
+	f.sendHead(9)
+	waitFor(t, "a failed fetch", func() bool { return testutil.ToFloat64(idx.metrics.failures) == 1 })
+
+	want := `
+# HELP launchpad_beacon_index_ready 1 once the first beacon index is built, otherwise 0.
+# TYPE launchpad_beacon_index_ready gauge
+launchpad_beacon_index_ready 1
+# HELP launchpad_beacon_index_slot Slot of the current beacon index.
+# TYPE launchpad_beacon_index_slot gauge
+launchpad_beacon_index_slot 1
+`
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(want), "launchpad_beacon_index_ready", "launchpad_beacon_index_slot"); err != nil {
+		t.Error(err)
+	}
+	if n := testutil.CollectAndCount(idx.metrics.seconds); n != 2 {
+		t.Errorf("%d build time series, want fetch and build", n)
+	}
+}
+
+func TestIndexCollectorBeforeFirstIndex(t *testing.T) {
+	c := newIndexCollector(&Indexer{}, time.Now)
+	// Only "ready 0": slot, age and validators are absent.
+	if n := testutil.CollectAndCount(c); n != 1 {
+		t.Errorf("%d series before the first index, want 1", n)
+	}
+	if got := testutil.ToFloat64(c); got != 0 {
+		t.Errorf("ready %v, want 0", got)
+	}
+}
+
+func TestIndexAge(t *testing.T) {
+	genesis := time.Unix(1_600_000_000, 0)
+	x := &Index{Slot: 10, GenesisTime: genesis, SlotDuration: 12 * time.Second}
+	c := newIndexCollector(staticSource{x}, func() time.Time { return genesis.Add(125 * time.Second) })
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(c)
+	want := `
+# HELP launchpad_beacon_index_age_seconds Now minus the start of the indexed slot. Absent until the first index.
+# TYPE launchpad_beacon_index_age_seconds gauge
+launchpad_beacon_index_age_seconds 5
+`
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(want), "launchpad_beacon_index_age_seconds"); err != nil {
+		t.Error(err)
+	}
+}
+
+type staticSource struct{ x *Index }
+
+func (s staticSource) Current() *Index { return s.x }

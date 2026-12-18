@@ -60,6 +60,14 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
 	if err != nil {
 		return err
 	}
+
+	reg := newRegistry()
+	httpMetrics, err := api.NewHTTPMetrics(reg)
+	if err != nil {
+		return err
+	}
+	reg.MustRegister(indexer.Collectors()...)
+	reg.MustRegister(api.DepositIndexAge(st))
 	// The health endpoints aren't in the spec, so they sit beside the
 	// spec-validated API router rather than in it.
 	mux := http.NewServeMux()
@@ -69,13 +77,14 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
 	mux.Handle("/", handler)
 	srv := &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           api.CORS(cfg.CORSOrigins)(mux),
+		Handler:           httpMetrics.Middleware(api.CORS(cfg.CORSOrigins)(mux)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return indexer.Run(ctx) })
 	g.Go(func() error { return watchChain(ctx, log.With("component", "chain"), nb, &chain, 5*time.Second) })
+	g.Go(func() error { return serveMetrics(ctx, cfg.MetricsListen, reg, log) })
 	g.Go(func() error {
 		log.Info("listening", "addr", cfg.Listen)
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {

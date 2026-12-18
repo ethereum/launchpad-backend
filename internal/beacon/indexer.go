@@ -26,6 +26,7 @@ type Indexer struct {
 	client       Client
 	fetchTimeout time.Duration
 	log          *slog.Logger
+	metrics      indexerMetrics
 
 	current atomic.Pointer[Index]
 
@@ -48,6 +49,7 @@ func NewIndexer(client Client, fetchTimeout time.Duration, log *slog.Logger) *In
 		client:       client,
 		fetchTimeout: fetchTimeout,
 		log:          log,
+		metrics:      newIndexerMetrics(),
 		wake:         make(chan struct{}, 1),
 	}
 }
@@ -178,17 +180,21 @@ func (i *Indexer) update(ctx context.Context) {
 	resp, err := i.client.BeaconState(fetchCtx, &api.BeaconStateOpts{State: stateID})
 	if err != nil {
 		if ctx.Err() == nil {
+			i.metrics.failures.Inc()
 			i.log.Error("fetch beacon state", "state", stateID, "err", err)
 		}
 		return
 	}
 	fetched := time.Since(start)
+	i.metrics.seconds.WithLabelValues("fetch").Observe(fetched.Seconds())
 
 	idx, err := BuildIndex(resp.Data, stateRoot, i.slotsPerEpoch)
 	if err != nil {
+		i.metrics.failures.Inc()
 		i.log.Error("build beacon index", "state", stateID, "err", err)
 		return
 	}
+	i.metrics.seconds.WithLabelValues("build").Observe((time.Since(start) - fetched).Seconds())
 	// Set before publishing: a published Index is never changed.
 	idx.SlotDuration = i.slotDuration
 	// The head event says whether its state is optimistic. The state

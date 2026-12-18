@@ -41,6 +41,9 @@ services:
     build: .
     command: ["deposit-indexer"]
     restart: unless-stopped
+    # Prometheus metrics, reachable from the host only.
+    ports:
+      - "127.0.0.1:9091:9090"
     depends_on:
       postgres:
         condition: service_healthy
@@ -68,6 +71,8 @@ services:
         condition: service_healthy
     ports:
       - "8080:8080"
+      # Prometheus metrics, reachable from the host only.
+      - "127.0.0.1:9090:9090"
     environment:
       LAUNCHPAD_BEACON_URL: ${BEACON_URL:?set BEACON_URL in .env}
       # Sent with every beacon node request. Uncomment it if your node needs

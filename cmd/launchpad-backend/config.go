@@ -20,8 +20,9 @@ const envPrefix = "LAUNCHPAD"
 
 // commonConfig holds settings shared by every subcommand.
 type commonConfig struct {
-	Config   string `mapstructure:"config"`
-	LogLevel string `mapstructure:"log-level"`
+	Config        string `mapstructure:"config"`
+	LogLevel      string `mapstructure:"log-level"`
+	MetricsListen string `mapstructure:"metrics-listen"`
 }
 
 // apiConfig holds the settings of the api subcommand.
@@ -166,6 +167,7 @@ func newRootCmd(api apiRunner, depositIndexer depositIndexerRunner) *cobra.Comma
 	pf := root.PersistentFlags()
 	pf.String("config", "", "path to a YAML config file (env "+envPrefix+"_CONFIG)")
 	pf.String("log-level", "info", "log level: debug, info, warn or error")
+	pf.String("metrics-listen", ":9090", "address for Prometheus /metrics, kept off the public network; empty disables it")
 
 	root.AddCommand(newAPICmd(api), newDepositIndexerCmd(depositIndexer))
 	return root

@@ -192,17 +192,17 @@ func TestCommitRangeKeepsFirstDepositAndIsIdempotent(t *testing.T) {
 	}
 
 	first := []Deposit{dep(10, 0, 0xaa, 1, false), dep(10, 1, 0xbb, 1, true)}
-	if err := w.CommitRange(ctx, nil, first, cursorAt(19)); err != nil {
+	if _, err := w.CommitRange(ctx, nil, first, cursorAt(19)); err != nil {
 		t.Fatal(err)
 	}
 	// Later range: a top-up of (aa, 1) is dropped, a new pair is kept.
 	second := []Deposit{dep(25, 0, 0xaa, 1, true), dep(25, 1, 0xaa, 2, true)}
 	c19 := cursorAt(19)
-	if err := w.CommitRange(ctx, &c19, second, cursorAt(29)); err != nil {
-		t.Fatal(err)
+	if n, err := w.CommitRange(ctx, &c19, second, cursorAt(29)); err != nil || n != 1 {
+		t.Fatalf("second range: inserted %d, %v; want 1 (the top-up is dropped)", n, err)
 	}
 	// Committing a range again is refused: the cursor has moved past it.
-	if err := w.CommitRange(ctx, &c19, second, cursorAt(29)); !errors.Is(err, ErrCursorMoved) {
+	if _, err := w.CommitRange(ctx, &c19, second, cursorAt(29)); !errors.Is(err, ErrCursorMoved) {
 		t.Fatalf("recommit: %v, want ErrCursorMoved", err)
 	}
 
@@ -220,13 +220,13 @@ func TestCursorRefusesAnotherChain(t *testing.T) {
 	s := migrated(t)
 	w := writer(t, s)
 	ctx := context.Background()
-	if err := w.CommitRange(ctx, nil, nil, cursorAt(5)); err != nil {
+	if _, err := w.CommitRange(ctx, nil, nil, cursorAt(5)); err != nil {
 		t.Fatal(err)
 	}
 	c5 := cursorAt(5)
 	other := cursorAt(6)
 	other.ChainID = 560048
-	if err := w.CommitRange(ctx, &c5, nil, other); err == nil {
+	if _, err := w.CommitRange(ctx, &c5, nil, other); err == nil {
 		t.Error("cursor moved to another chain")
 	}
 	other = cursorAt(4)
@@ -239,10 +239,10 @@ func TestCursorRefusesAnotherChain(t *testing.T) {
 	from.ChainID = 560048
 	to := cursorAt(6)
 	to.ChainID = 560048
-	if err := w.CommitRange(ctx, &from, nil, to); !errors.Is(err, ErrCursorMoved) {
+	if _, err := w.CommitRange(ctx, &from, nil, to); !errors.Is(err, ErrCursorMoved) {
 		t.Errorf("commit from another chain's cursor: %v", err)
 	}
-	if err := w.CommitRange(ctx, nil, nil, to); !errors.Is(err, ErrCursorMoved) {
+	if _, err := w.CommitRange(ctx, nil, nil, to); !errors.Is(err, ErrCursorMoved) {
 		t.Errorf("first commit over an existing cursor: %v", err)
 	}
 	if c, _ := s.Cursor(ctx); c == nil || *c != cursorAt(5) {
@@ -254,7 +254,7 @@ func TestRewind(t *testing.T) {
 	s := migrated(t)
 	w := writer(t, s)
 	ctx := context.Background()
-	if err := w.CommitRange(ctx, nil, []Deposit{dep(10, 0, 0xaa, 1, true), dep(20, 0, 0xaa, 2, true), dep(30, 0, 0xaa, 3, true)}, cursorAt(30)); err != nil {
+	if _, err := w.CommitRange(ctx, nil, []Deposit{dep(10, 0, 0xaa, 1, true), dep(20, 0, 0xaa, 2, true), dep(30, 0, 0xaa, 3, true)}, cursorAt(30)); err != nil {
 		t.Fatal(err)
 	}
 	// A rewind from a stale cursor is refused and deletes nothing.
@@ -314,10 +314,10 @@ func TestIdleWriterLosesLockAndCannotWrite(t *testing.T) {
 		t.Fatalf("standby never took the lock: %v", err)
 	}
 	defer standby.Release()
-	if err := silent.CommitRange(ctx, nil, nil, cursorAt(1)); err == nil {
+	if _, err := silent.CommitRange(ctx, nil, nil, cursorAt(1)); err == nil {
 		t.Fatal("writer that lost the lock committed")
 	}
-	if err := standby.CommitRange(ctx, nil, nil, cursorAt(1)); err != nil {
+	if _, err := standby.CommitRange(ctx, nil, nil, cursorAt(1)); err != nil {
 		t.Fatalf("standby commit: %v", err)
 	}
 }
@@ -343,7 +343,7 @@ func TestKeepAliveHoldsLock(t *testing.T) {
 	if _, err := b.LockIndexer(ctx, 0); err == nil {
 		t.Fatal("standby took the lock from a live writer")
 	}
-	if err := w.CommitRange(context.Background(), nil, nil, cursorAt(1)); err != nil {
+	if _, err := w.CommitRange(context.Background(), nil, nil, cursorAt(1)); err != nil {
 		t.Fatalf("live writer commit: %v", err)
 	}
 	stop()
@@ -407,7 +407,7 @@ func TestTwoConnectionsAreEnoughForTheIndexer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer w.Release()
-	if err := w.CommitRange(ctx, nil, []Deposit{dep(1, 0, 1, 1, true)}, cursorAt(1)); err != nil {
+	if _, err := w.CommitRange(ctx, nil, []Deposit{dep(1, 0, 1, 1, true)}, cursorAt(1)); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.Analyze(ctx); err != nil {
@@ -455,7 +455,7 @@ func TestDepositsBySender(t *testing.T) {
 	w := writer(t, s)
 	ctx := context.Background()
 	// Sender aa: pubkeys 3, 1, 2 in chain order; sender bb: pubkey 9.
-	if err := w.CommitRange(ctx, nil, []Deposit{
+	if _, err := w.CommitRange(ctx, nil, []Deposit{
 		dep(10, 4, 0xaa, 3, true), dep(10, 7, 0xbb, 9, true), dep(11, 0, 0xaa, 1, false), dep(12, 2, 0xaa, 2, true),
 	}, cursorAt(12)); err != nil {
 		t.Fatal(err)

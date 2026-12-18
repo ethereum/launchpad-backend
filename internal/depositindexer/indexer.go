@@ -29,7 +29,8 @@ type Store interface {
 	Cursor(ctx context.Context) (*store.Cursor, error)
 	// CommitRange and Rewind write only if the stored cursor is still
 	// from, else return store.ErrCursorMoved.
-	CommitRange(ctx context.Context, from *store.Cursor, deposits []store.Deposit, to store.Cursor) error
+	// CommitRange returns how many rows it inserted.
+	CommitRange(ctx context.Context, from *store.Cursor, deposits []store.Deposit, to store.Cursor) (int, error)
 	Rewind(ctx context.Context, from, to store.Cursor) error
 	// Analyze refreshes the query planner's statistics for the deposits.
 	Analyze(ctx context.Context) error
@@ -46,11 +47,12 @@ type Config struct {
 
 // Indexer follows the execution chain into a Store.
 type Indexer struct {
-	el     Execution
-	st     Store
-	cfg    Config
-	log    *slog.Logger
-	domain [32]byte
+	el      Execution
+	st      Store
+	cfg     Config
+	log     *slog.Logger
+	domain  [32]byte
+	metrics *metrics
 
 	// span is the current range size: halved when eth_getLogs fails,
 	// doubled back towards LogRange after each success.
@@ -67,13 +69,15 @@ var errBranchChanged = errors.New("chain changed while reading the range")
 
 // New returns an Indexer.
 func New(el Execution, st Store, cfg Config, log *slog.Logger) *Indexer {
+	m := newMetrics()
 	return &Indexer{
-		el:     el,
-		st:     st,
-		cfg:    cfg,
-		log:    log,
-		domain: deposit.Domain(cfg.Network.GenesisForkVersion),
-		span:   max(cfg.LogRange, 1),
+		el:      instrumented{Execution: el, errors: m.rpcErrors},
+		st:      st,
+		cfg:     cfg,
+		log:     log,
+		domain:  deposit.Domain(cfg.Network.GenesisForkVersion),
+		metrics: m,
+		span:    max(cfg.LogRange, 1),
 	}
 }
 
@@ -143,6 +147,7 @@ func (x *Indexer) step(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	x.metrics.setCursor(cur, head)
 	if head < x.cfg.Confirmations {
 		return false, nil
 	}
@@ -213,6 +218,7 @@ func (x *Indexer) rewind(ctx context.Context, cur *store.Cursor) error {
 	if err := x.st.Rewind(ctx, *cur, x.cursorAt(hs[0])); err != nil {
 		return err
 	}
+	x.metrics.rewinds.Inc()
 	x.log.Warn("reorg: cursor block no longer canonical; rewound", "cursor", cur.BlockNumber, "to", to)
 	return nil
 }
@@ -317,9 +323,11 @@ func (x *Indexer) indexRange(ctx context.Context, cur *store.Cursor, from, to ui
 			ValidSignature: valid[i],
 		})
 	}
-	if err := x.st.CommitRange(ctx, cur, rows, x.cursorAt(last)); err != nil {
+	inserted, err := x.st.CommitRange(ctx, cur, rows, x.cursorAt(last))
+	if err != nil {
 		return 0, err
 	}
+	x.metrics.indexed.Add(float64(inserted))
 	return len(logs), nil
 }
 

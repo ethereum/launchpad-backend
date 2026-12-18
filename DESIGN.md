@@ -70,7 +70,7 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | Deposit-backed handler (`validator/eth1/{address}`) | Done: `internal/api/deposits.go`, with the schema, chain and cursor freshness 503s. |
 | CI (GitHub Actions, golangci-lint) | Done: `.github/workflows/ci.yml` and `.golangci.yml`. Releases not started. |
 | Container image and ghcr releases | `Dockerfile` and `docker-compose.example.yaml` done and run against Mainnet. Release workflow and ghcr publishing not started. |
-| CORS, health checks, Prometheus metrics | CORS and health checks done (`internal/api/cors.go`, `internal/api/health.go`). Metrics not started. |
+| CORS, health checks, Prometheus metrics | Done (`internal/api/cors.go`, `internal/api/health.go`, `internal/api/metrics.go`, `internal/beacon/metrics.go`, `internal/depositindexer/metrics.go`). The deposit-gap metrics come with step 2a. |
 | Tested against a real beacon or execution node | Yes: the beacon handlers and the deposit indexer, on Mainnet, through Compose. |
 
 ## Architecture
@@ -750,7 +750,8 @@ beside the API:
 
 Decided: both modes expose Prometheus metrics (`prometheus/client_golang`)
 at `/metrics` on `metrics-listen`. That is a separate address from the API,
-so metrics are never public. The metrics must cover two things: **HTTP
+so metrics are never public. A standby `deposit-indexer` serves its
+process metrics while it waits for the lock. The metrics must cover two things: **HTTP
 endpoint usage**, and **index age** for both the beacon index and the
 deposit index.
 
@@ -773,9 +774,9 @@ users looked up which wallets. Requests that match no operation use
 | `launchpad_beacon_state_fetch_failures_total` | counter | | Failed state fetches or builds (the previous index stays in place). |
 | `launchpad_beacon_index_validators` | gauge | | Validators in the current index. |
 | `launchpad_deposit_index_age_seconds` | gauge, computed at scrape time | | Now minus the deposit cursor's block timestamp, as `api` sees it. This is the value its 503 rule uses. |
-| `launchpad_deposit_gap_valid` | gauge | | 1 when the deposit gap reaches the index's coverage hash, otherwise 0. |
-| `launchpad_deposit_gap_blocks` | gauge | | Execution blocks in the current deposit gap. |
-| `launchpad_execution_head_age_seconds` | gauge, computed at scrape time | | Now minus the gap head's timestamp. This is the value the deposits endpoint's 503 rule uses. |
+| `launchpad_deposit_gap_valid` (step 2a) | gauge | | 1 when the deposit gap reaches the index's coverage hash, otherwise 0. |
+| `launchpad_deposit_gap_blocks` (step 2a) | gauge | | Execution blocks in the current deposit gap. |
+| `launchpad_execution_head_age_seconds` (step 2a) | gauge, computed at scrape time | | Now minus the gap head's timestamp. This is the value the deposits endpoint's 503 rule uses. |
 
 ### deposit-indexer
 
@@ -817,7 +818,7 @@ with the work that needs them.
 | `config` | both | — | YAML file path. **Existing.** |
 | `log-level` | both | `info` | **Existing.** |
 | `network` | both | — (required unless `beacon-url` is set) | **Existing** for `deposit-indexer`. `mainnet` or `hoodi`. Selects the presets in [Source](#source). No default, so a deployment can't silently run against the wrong network. |
-| `metrics-listen` | both | `:9090` | Prometheus `/metrics` address (see [Metrics](#metrics)). Keep it off the public network. |
+| `metrics-listen` | both | `:9090` | **Existing.** Prometheus `/metrics` address (see [Metrics](#metrics)). Keep it off the public network. Empty disables it. |
 | `database-url` | both | — (required) | **Existing.** Postgres URL, e.g. `postgres://user:pass@host:5432/launchpad?sslmode=require`. Each mode uses its own database user: read-write for `deposit-indexer`, read-only for `api`. |
 | `database-max-conns` | both | `4` for `deposit-indexer`, `2` for `api` | **Existing.** Most connections in the mode's Postgres pool, so a small Postgres isn't overrun. Overrides `pool_max_conns` in `database-url`. The indexer needs at least 2: its lock holds one for the whole run, and migrating and committing need another. Budget across every process on the instance: production runs both networks' indexers and apis on one DigitalOcean `db-s-1vcpu-1gb` cluster, which allows only about 22 user connections, so the sum of `database-max-conns` over all processes, plus room for `psql`, must stay under that. Connect directly, never through a transaction-mode pooler such as DO's PgBouncer pools: the indexer's advisory locks are session-level. |
 | `listen` | api | `:8080` | **Existing.** |
