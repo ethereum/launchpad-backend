@@ -1,0 +1,16 @@
+{
+  "mainnet": {
+    "chain_id": 1,
+    "deposit_contract": "0x00000000219ab540356cBB839Cbe05303d7705Fa",
+    "start_block": 11052984,
+    "genesis_fork_version": "0x00000000",
+    "note": "start_block is the contract's deployment block."
+  },
+  "hoodi": {
+    "chain_id": 560048,
+    "deposit_contract": "0x00000000219ab540356cBB839Cbe05303d7705Fa",
+    "start_block": 0,
+    "genesis_fork_version": "0x10000910",
+    "note": "Hoodi's genesis puts the contract at mainnet's address, so it can hold deposits from block 0."
+  }
+}
