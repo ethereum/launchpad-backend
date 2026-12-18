@@ -239,11 +239,17 @@ func TestOptimisticStatusChangeOnSameRoot(t *testing.T) {
 	}
 	n := len(f.requests())
 
+	changed := idx.Changed()
 	f.mu.Lock()
 	f.optimistic = false
 	f.mu.Unlock()
 	f.sendHead(7)
 	waitFor(t, "no longer optimistic", func() bool { return !idx.Current().Optimistic })
+	select {
+	case <-changed:
+	default:
+		t.Error("Changed not closed: the deposit gap would keep the optimistic index")
+	}
 	if got := idx.Current(); got == first || got.Slot != 7 {
 		t.Errorf("index %p slot %d, want a new index for slot 7", got, got.Slot)
 	}
@@ -362,3 +368,27 @@ launchpad_beacon_index_age_seconds 5
 type staticSource struct{ x *Index }
 
 func (s staticSource) Current() *Index { return s.x }
+
+func TestChangedClosesOnPublish(t *testing.T) {
+	f := &fakeClient{}
+	idx := start(t, f)
+	waitFor(t, "startup index", slotIs(idx, 1))
+	changed := idx.Changed()
+	select {
+	case <-changed:
+		t.Fatal("closed before a new index")
+	default:
+	}
+	f.sendHead(2)
+	select {
+	case <-changed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("not closed after a new index")
+	}
+	if got := idx.Current().Slot; got != 2 {
+		t.Errorf("slot = %d after Changed closed, want 2", got)
+	}
+	if idx.Changed() == changed {
+		t.Error("Changed returned a closed channel")
+	}
+}

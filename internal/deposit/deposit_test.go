@@ -150,3 +150,18 @@ func TestDomain(t *testing.T) {
 		t.Errorf("mainnet deposit domain %s, want %s", got, want)
 	}
 }
+
+func TestEncodeRoundTrips(t *testing.T) {
+	e := Event{Pubkey: phase0.BLSPubKey{1}, WithdrawalCredentials: [32]byte{2}, Amount: 32_000_000_000, Signature: phase0.BLSSignature{3}, Index: 7}
+	data, err := e.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Decode(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != e {
+		t.Errorf("got %+v, want %+v", got, e)
+	}
+}

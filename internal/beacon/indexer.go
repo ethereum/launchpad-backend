@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -29,6 +30,10 @@ type Indexer struct {
 	metrics      indexerMetrics
 
 	current atomic.Pointer[Index]
+	// changed is closed when the next Index is published. Guarded by mu;
+	// nil until someone asks for it.
+	mu      sync.Mutex
+	changed chan struct{}
 
 	// slotsPerEpoch and slotDuration are read from the beacon node's spec
 	// by Run before it indexes anything. Only Run's goroutine uses them.
@@ -57,6 +62,29 @@ func NewIndexer(client Client, fetchTimeout time.Duration, log *slog.Logger) *In
 // Current returns the latest Index, or nil if no state has been indexed yet.
 func (i *Indexer) Current() *Index {
 	return i.current.Load()
+}
+
+// Changed returns a channel that is closed when the next Index is
+// published. Ask for it before reading Current, so an Index published in
+// between isn't missed.
+func (i *Indexer) Changed() <-chan struct{} {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.changed == nil {
+		i.changed = make(chan struct{})
+	}
+	return i.changed
+}
+
+// publish makes idx the current Index and wakes Changed's waiters.
+func (i *Indexer) publish(idx *Index) {
+	i.current.Store(idx)
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.changed != nil {
+		close(i.changed)
+		i.changed = nil
+	}
 }
 
 // setupRetry is how long Run waits before trying an unreachable beacon
@@ -172,7 +200,7 @@ func (i *Indexer) update(ctx context.Context) {
 			if cur.Optimistic != optimistic {
 				next := *cur
 				next.Optimistic = optimistic
-				i.current.Store(&next)
+				i.publish(&next)
 				i.log.Info("beacon state optimistic status changed", "slot", next.Slot, "optimistic", optimistic)
 			}
 			return
@@ -210,7 +238,7 @@ func (i *Indexer) update(ctx context.Context) {
 	// The head event says whether its state is optimistic. The state
 	// fetched by name at startup has no event; the response may carry it.
 	idx.Optimistic = optimistic || resp.Metadata["Eth-Execution-Optimistic"] == "true" || resp.Metadata["execution_optimistic"] == true
-	i.current.Store(idx)
+	i.publish(idx)
 	i.log.Info("indexed beacon state",
 		"slot", idx.Slot,
 		"state", stateID,

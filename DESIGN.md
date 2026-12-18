@@ -64,7 +64,7 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | Beacon state follower (fetch on head, coalesce, RCU swap) | Done. Building the index from a state is a stub. |
 | Beacon index contents and status computation | Done, including the deposit-gap fields (coverage hash, pending deposit and builder pubkeys, optimistic flag). The coverage hash was checked against a Mainnet (Fulu) block; Gloas is covered by unit tests only. |
 | Beacon-backed handlers (4 endpoints) | Done: `epoch/latest`, `ethstore/latest`, `validator/{ids}`, `withdrawalCredentials`. |
-| Deposit gap and the double-deposit check | Designed, not started. |
+| Deposit gap and the double-deposit check | The gap is done (`internal/gap`). The deposits endpoint is still a stub. |
 | Deposit indexer and Postgres | Done: `internal/store` (goose migrations, cursor, rewind, indexer lock), `internal/depositindexer` (backfill, follow, reorgs, branch checks), network presets, and Postgres in `docker-compose.example.yaml`. Run against a Mainnet archive node (reth); a full backfill takes a few hours. |
 | Deposit signature verification | Done: `internal/deposit`, blst. Tested on real Mainnet deposits, valid and invalid. |
 | Deposit-backed handler (`validator/eth1/{address}`) | Done: `internal/api/deposits.go`, with the schema, chain and cursor freshness 503s. |
@@ -329,6 +329,11 @@ reaches a recent execution head.
    decoding as [the deposit indexer](#source)). Walking by hash makes the gap
    reorg-safe: every block in it is an ancestor of the head it was built
    from. Fetch headers as raw JSON, as the deposit indexer does.
+   Before walking, look up H's header: its number bounds the walk. If the
+   execution node doesn't have H, or H is above the head or more than
+   `max-gap-blocks` below it, the gap is invalid without walking. If the
+   walk reaches H's height at another block, the gap is invalid too.
+   Logs that don't decode fail the refresh rather than being skipped.
 3. **Cap the walk** at `max-gap-blocks`. If the walk doesn't reach H within
    the cap, H is not an ancestor of the execution head: a reorg, or the
    execution and beacon nodes disagree, or the execution node is behind. The
@@ -340,7 +345,10 @@ reaches a recent execution head.
    normally one or two blocks.
 5. **Publish atomically.** A gap snapshot holds the `*Index` it was built
    for, the head's hash, number and timestamp, and the set of gap pubkeys.
-   Swap it in with `atomic.Pointer`, like the index. The deposits handler
+   Swap it in with `atomic.Pointer`, like the index. A failed refresh
+   keeps the previous snapshot; its head ages until the freshness rule
+   trips. The beacon `Indexer.Changed()` channel triggers the refresh on a
+   new index. The deposits handler
    loads the snapshot once and uses its index, so the state and the gap
    always belong together.
 
@@ -862,6 +870,7 @@ internal/beacon/         head follower and in-memory index
 internal/deposit/        deposit log decoding, signature verification
 internal/depositindexer/ the deposit indexer's follow loop
 internal/execution/      execution node JSON-RPC client (both modes)
+internal/gap/            the deposit gap (api)
 internal/network/        network presets
 internal/store/          Postgres, migrations
 docs/                    beaconcha.in audit
@@ -869,7 +878,6 @@ openapi.yaml             API contract (edit this, then go generate)
 config.example.yaml      every config key, with defaults
 ```
 
-Expected addition: `internal/gap/` (the deposit gap).
 
 - **Build and test:** `go build ./...`, `go vet ./...` and
   `go test -race ./...`. Go 1.26 is required; with `GOTOOLCHAIN=auto` (the
@@ -951,10 +959,12 @@ Suggested order, one commit (or PR) each:
    first index.
 2a. **Deposit gap and the deposits endpoint.** The index fields are done
    (pending deposit and builder pubkeys, coverage hash, optimistic flag).
-   The shared execution client (`internal/execution`) is done. Still to do: `execution-url`
-   for `api`, the gap walk and refresh, and `validator/{pubkeys}/deposits` with the gap 503
-   (see [Deposit gap](#deposit-gap-the-double-deposit-check)). Include the
-   tests listed there, and a check against the Hoodi case.
+   The shared execution client (`internal/execution`) and the gap walk
+   (`internal/gap`) are done, with the gap tests listed there. Still to
+   do: `execution-url` for `api`, and `validator/{pubkeys}/deposits` with
+   the gap 503 and the stale, optimistic and unknown-key tests (see
+   [Deposit gap](#deposit-gap-the-double-deposit-check)). Then a check
+   against the Hoodi case.
 3. **Postgres and migrations.** Done.
 4. **Deposit indexer.** Done, tested with a fake execution node and run on
    Mainnet. Still to do: a run on Hoodi, which runs Gloas.
