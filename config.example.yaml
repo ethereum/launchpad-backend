@@ -19,3 +19,28 @@ state-timeout: 2m # timeout for fetching one beacon state
 # secret store over this file.
 beacon-header: []
 #  - "Authorization: Bearer ..."
+
+# deposit-indexer
+network: "" # mainnet or hoodi (required unless beacon-url is set)
+# beacon-url and beacon-header (above) are optional here: when set, the
+# chain ID, deposit contract and genesis fork version are read from the
+# beacon node at startup, and the indexer refuses to start if they disagree
+# with the network.
+# Read-write Postgres user. Contains the password unless PGPASSWORD supplies
+# it: prefer LAUNCHPAD_DATABASE_URL from a secret store over this file.
+database-url: "" # required
+database-max-conns: 4 # at least 2; overrides pool_max_conns in database-url
+execution-url: "" # execution node JSON-RPC URL (required)
+execution-header: [] # like beacon-header
+confirmations: 12 # blocks to stay behind the execution head
+rewind: 64 # blocks to delete and re-index after a reorg
+log-range: 2000 # most blocks per eth_getLogs call (halved on error)
+poll-interval: 12s # wait when caught up, and after an error
+# How long Postgres keeps the indexer lock after the indexer goes silent
+# (e.g. its host went down), before a standby indexer can take over.
+session-timeout: 1m
+# Overrides for the network preset; empty keeps the preset's value.
+chain-id: ""
+deposit-contract: ""
+start-block: ""
+genesis-fork-version: ""

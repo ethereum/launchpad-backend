@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	eth2client "github.com/attestantio/go-eth2-client"
 	eth2http "github.com/attestantio/go-eth2-client/http"
 	"github.com/rs/zerolog"
 	"golang.org/x/sync/errgroup"
@@ -21,18 +22,9 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
 	if err != nil {
 		return err
 	}
-	client, err := eth2http.New(ctx,
-		eth2http.WithAddress(cfg.BeaconURL),
-		eth2http.WithExtraHeaders(headers),
-		// The head event stream doesn't use this client, so it still follows
-		// redirects to other hosts with the headers: see Remaining work in
-		// DESIGN.md.
-		eth2http.WithHTTPClient(newHTTPClient(cfg.StateTimeout)),
-		eth2http.WithTimeout(cfg.StateTimeout),
-		eth2http.WithLogLevel(zerolog.WarnLevel),
-	)
+	client, err := dialBeacon(ctx, cfg.BeaconURL, headers, cfg.StateTimeout)
 	if err != nil {
-		return fmt.Errorf("connect to beacon node: %w", err)
+		return err
 	}
 	bc, ok := client.(beacon.Client)
 	if !ok {
@@ -66,4 +58,23 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
 		return srv.Shutdown(shutdownCtx)
 	})
 	return g.Wait()
+}
+
+// dialBeacon connects to a beacon node's REST API. timeout bounds each
+// request.
+func dialBeacon(ctx context.Context, url string, headers map[string]string, timeout time.Duration) (eth2client.Service, error) {
+	client, err := eth2http.New(ctx,
+		eth2http.WithAddress(url),
+		eth2http.WithExtraHeaders(headers),
+		// The head event stream doesn't use this client, so it still follows
+		// redirects to other hosts with the headers: see Remaining work in
+		// DESIGN.md.
+		eth2http.WithHTTPClient(newHTTPClient(timeout)),
+		eth2http.WithTimeout(timeout),
+		eth2http.WithLogLevel(zerolog.WarnLevel),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("connect to beacon node: %w", err)
+	}
+	return client, nil
 }

@@ -65,13 +65,13 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | Beacon index contents and status computation | Done for the four beacon-backed handlers. The deposit-gap fields (pending deposit and builder pubkeys, coverage hash, optimistic flag) are not built yet. |
 | Beacon-backed handlers (4 endpoints) | Done: `epoch/latest`, `ethstore/latest`, `validator/{ids}`, `withdrawalCredentials`. |
 | Deposit gap and the double-deposit check | Designed, not started. |
-| Deposit indexer and Postgres | Not started. The subcommand exists and exits with an error. |
-| Deposit signature verification | Not started. |
+| Deposit indexer and Postgres | Done: `internal/store` (goose migrations, cursor, rewind, indexer lock), `internal/depositindexer` (backfill, follow, reorgs, branch checks), network presets, and Postgres in `docker-compose.example.yaml`. Run against a Mainnet archive node (reth); a full backfill takes a few hours. |
+| Deposit signature verification | Done: `internal/deposit`, blst. Tested on real Mainnet deposits, valid and invalid. |
 | Deposit-backed handler (`validator/eth1/{address}`) | Not started. |
 | CI (GitHub Actions, golangci-lint) | Not started. |
 | Container image and ghcr releases | `Dockerfile` and `docker-compose.example.yaml` done and run against Mainnet. Release workflow and ghcr publishing not started. |
 | CORS, health checks, Prometheus metrics | Not started. |
-| Tested against a real beacon or execution node | No. |
+| Tested against a real beacon or execution node | Yes: the beacon handlers and the deposit indexer, on Mainnet, through Compose. |
 
 ## Architecture
 
@@ -127,7 +127,7 @@ Each decision has its reason. Raise a question before changing one.
 | oapi-codegen v2.9 with a chi server and strict interface | Typed handlers and response types from the spec, so spec drift fails the build. chi, because Go's `net/http` mux rejects beaconcha.in's overlapping paths. v2.9 supports OpenAPI 3.1 and needs Go 1.26. |
 | Request validation by middleware against the embedded spec | Patterns, `maxItems` and ranges live only in `openapi.yaml`. Handlers can assume their inputs are well-formed. |
 | cobra and Viper for configuration | One definition per setting gives a flag, an env var and a YAML key. |
-| Network parameters (chain ID, deposit contract, start block, genesis fork version) come from a required `network` preset, overridable in config | `deposit-indexer`'s only node connection is the execution RPC (`execution-url`), so it can't ask a beacon node. A required setting with no default means a deployment can't silently index the wrong network. |
+| Network parameters (chain ID, deposit contract, start block, genesis fork version) come from a `network` preset, overridable in config, and are checked against an optional beacon node | No standard execution RPC method returns the deposit contract, so the presets and overrides are the source. With `beacon-url` set, `deposit-indexer` reads `/eth/v1/config/deposit_contract` and the genesis, refuses to start on any disagreement, and needs no `network`: it picks the preset with the beacon node's chain ID, or takes the beacon node's values for any other network. Without either setting it refuses to start, so a deployment can't silently index the wrong network. |
 | Postgres credentials in config (`database-url`), a different database user per mode | `deposit-indexer` gets a read-write user and `api` a read-only one. Supply it through `LAUNCHPAD_DATABASE_URL` or `PG*` variables from a secret store, and never log it. |
 | Prometheus metrics on a separate `metrics-listen` port, covering HTTP usage per operation and the age of both indexes | Index age is what tells you the 503 rules are about to trip. Metrics are labelled by OpenAPI operation, never by path, because paths contain wallet addresses and pubkeys. A separate port keeps metrics off the public network. |
 | CI on GitHub Actions: golangci-lint, `go test -race` against a Postgres service, a generated-code drift check, `go mod tidy`, spec lint, image build | Every change is checked the same way, including that `api.gen.go` matches `openapi.yaml`. |
@@ -377,7 +377,18 @@ returns **503**.
 
 ## Deposit indexer (deposit-indexer mode)
 
-Nothing exists yet beyond the subcommand. This is the agreed design.
+Built as designed below, in `internal/store`, `internal/deposit`,
+`internal/network` and `internal/depositindexer`.
+
+- **Rewind depth.** Only the cursor's own hash is stored, so a reorg deeper
+  than `rewind` + `confirmations` (76 blocks by default) would go unnoticed
+  below the new cursor. That is past Mainnet finality.
+- **Throughput.** Against a Mainnet archive node over the internet
+  (December 2026), the backfill ran at about 3,600 blocks/s before the first
+  deposits and about 500 blocks/s (150 deposits/s) through the late-2020
+  genesis rush, at 3% CPU. It is bound by round trips: sender lookups are
+  sequential batches of 200 `eth_getTransactionByHash`. Running several
+  batches at once is the obvious speed-up if backfill time matters.
 
 ### Purpose
 
@@ -399,9 +410,11 @@ this index. It is served from the beacon state (see
   `index` are little-endian. All four of pubkey, withdrawal credentials,
   amount and signature are needed to verify the signature, but only the
   pubkey and the result are stored.
-- **Network parameters come from config, not a beacon node.**
-  `deposit-indexer`'s only node connection is `execution-url`. The `network`
-  setting selects these presets, and each can be overridden:
+- **Network parameters come from config, checked against a beacon node.**
+  No execution RPC method returns the deposit contract. The `network`
+  setting selects these presets, kept in
+  [`internal/network/presets.json`](internal/network/presets.json) and
+  embedded in the binary. Each can be overridden:
 
   | Parameter | Mainnet | Hoodi |
   |---|---|---|
@@ -412,7 +425,11 @@ this index. It is served from the beacon state (see
 
   Verify every value against the chain before relying on it. At startup,
   check that the execution node's `eth_chainId` matches the preset, and that
-  `deposit_cursor` (if present) has the same chain ID and contract.
+  `deposit_cursor` (if present) has the same chain ID and contract. With
+  `beacon-url` set, also check the chain ID, contract and genesis fork
+  version against the beacon node, or take them from it when `network` is
+  unset. Other networks then need only a `start-block`: a beacon node can't
+  report it, and the default of 0 just makes the first scan longer.
 - **Sender:** `from` of the transaction that emitted the log. Batch
   `eth_getTransactionByHash` (or `eth_getBlockReceipts`) over JSON-RPC. Read
   `from` from the raw JSON. Note that deposits made through batching
@@ -431,8 +448,11 @@ this index. It is served from the beacon state (see
    header, and verify each deposit's signature. Keep only the first deposit
    of each (sender, pubkey) within the range, then insert those rows and
    advance the cursor in **one transaction**, using `ON CONFLICT DO NOTHING`.
-   That skips pairs already stored from earlier ranges, and makes re-running
-   a range idempotent.
+   That skips pairs already stored from earlier ranges. The cursor update
+   is conditional on the cursor the range was built on (block number and
+   hash; no row for the first range): if it has moved, the transaction
+   writes nothing and the next iteration starts from the stored cursor.
+   Rewinds are conditional the same way.
 3. Then follow the chain the same way.
 4. **Reorgs:** stay `confirmations` blocks behind head (configurable,
    default 12). On every iteration, compare the cursor's stored block hash
@@ -597,8 +617,22 @@ the database is behind.
   can briefly overlap. Hold a Postgres advisory lock while checking and
   applying, so exactly one migrates and the other waits, then finds the
   database up to date. Run one indexer in steady state. The indexing loop
-  should also hold a session-level advisory lock, so a second indexer waits
-  rather than racing on the cursor.
+  also holds a session-level advisory lock, so a second indexer waits as a
+  standby rather than racing on the cursor.
+- **Lock takeover (built):** every index write goes over the session that
+  holds the lock (`store.Writer`), so an indexer whose session ended can't
+  write after a standby takes over. The session sets `idle_session_timeout`
+  (`session-timeout`, default 1m) and pings every quarter of it. If the
+  indexer's host vanishes, Postgres ends the silent session and frees the
+  lock within the timeout, rather than when TCP keepalives give up (hours by
+  default). A failed ping stops the indexer, and its restart waits for the
+  lock again. Catching up costs little: 48 hours of Mainnet (14,400 blocks,
+  about 700 deposits) takes seconds.
+- **Conditional writes (built):** correctness doesn't rest on the lock.
+  Every commit and rewind moves the cursor only from the one it read (see
+  step 2 above), so a writer that lost the lock, or any second writer,
+  can't overwrite newer progress with stale work. The lock only keeps a
+  standby from duplicating the active indexer's RPC work.
 - **Tooling (decided):** `github.com/pressly/goose/v3`'s `Provider`, reading
   the embedded `embed.FS`, recording versions in goose's own table, with a
   Postgres session locker for the advisory lock.
@@ -623,8 +657,8 @@ The frontend doesn't read this field, but the spec requires it on
 - **Check:** `bls.Verify(pubkey, signing_root, signature)` with
   `signing_root = hash_tree_root(SigningData{hash_tree_root(DepositMessage{pubkey, withdrawal_credentials, amount}), domain})`
   and `domain = compute_domain(DOMAIN_DEPOSIT = 0x03000000, GENESIS_FORK_VERSION, zero root)`.
-- **Genesis fork version:** from the `network` preset (see
-  [Source](#source)), overridable in config. Mainnet is `0x00000000`, Hoodi
+- **Genesis fork version:** from the `network` preset or the beacon node
+  (see [Source](#source)), overridable in config. Mainnet is `0x00000000`, Hoodi
   `0x10000910`.
 - **Library:** `github.com/supranational/blst/bindings/go` (needs cgo) with
   the ciphersuite `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`. Treat a
@@ -770,24 +804,28 @@ with the work that needs them.
 |---|---|---|---|
 | `config` | both | — | YAML file path. **Existing.** |
 | `log-level` | both | `info` | **Existing.** |
-| `network` | both | — (required) | `mainnet` or `hoodi`. Selects the presets in [Source](#source). No default, so a deployment can't silently run against the wrong network. |
+| `network` | both | — (required unless `beacon-url` is set) | **Existing** for `deposit-indexer`. `mainnet` or `hoodi`. Selects the presets in [Source](#source). No default, so a deployment can't silently run against the wrong network. |
 | `metrics-listen` | both | `:9090` | Prometheus `/metrics` address (see [Metrics](#metrics)). Keep it off the public network. |
-| `database-url` | both | — (required) | Postgres URL, e.g. `postgres://user:pass@host:5432/launchpad?sslmode=require`. Each mode uses its own database user: read-write for `deposit-indexer`, read-only for `api`. |
+| `database-url` | both | — (required) | **Existing** for `deposit-indexer`. Postgres URL, e.g. `postgres://user:pass@host:5432/launchpad?sslmode=require`. Each mode uses its own database user: read-write for `deposit-indexer`, read-only for `api`. |
+| `database-max-conns` | both | `4` for `deposit-indexer`; `api`'s set in step 6 | **Existing** for `deposit-indexer`. Most connections in the mode's Postgres pool, so a small Postgres isn't overrun. Overrides `pool_max_conns` in `database-url`. The indexer needs at least 2: its lock holds one for the whole run, and migrating and committing need another. Budget across every process on the instance: production runs both networks' indexers and apis on one DigitalOcean `db-s-1vcpu-1gb` cluster, which allows only about 22 user connections, so the sum of `database-max-conns` over all processes, plus room for `psql`, must stay under that. Connect directly, never through a transaction-mode pooler such as DO's PgBouncer pools: the indexer's advisory locks are session-level. |
 | `listen` | api | `:8080` | **Existing.** |
-| `beacon-url` | api | `http://localhost:5052` | **Existing.** |
+| `beacon-url` | both | `api`: `http://localhost:5052`; `deposit-indexer`: none | **Existing.** For `deposit-indexer`, optional: the network's chain ID, deposit contract and genesis fork version are read from it at startup and checked (see [Source](#source)). |
 | `state-timeout` | api | `2m` | **Existing.** |
-| `beacon-header` | api | none | **Existing.** Extra `"Name: value"` headers for beacon node requests, e.g. an API key. Repeatable; comma-separated in `LAUNCHPAD_BEACON_HEADER`. A credential: errors never quote it and it is never logged. |
+| `beacon-header` | both | none | **Existing.** Extra `"Name: value"` headers for beacon node requests, e.g. an API key. Repeatable; comma-separated in `LAUNCHPAD_BEACON_HEADER`. A credential: errors never quote it and it is never logged. |
 | `max-index-lag` | api | `4` | Slots the beacon index may trail the wall clock before `/readyz` returns 503. Set it from measurements near the production node. |
 | `max-gap-age` | api | `36s` | How old the deposit gap's execution head may be before the deposits endpoint returns 503. Three slots, so one or two missed slots don't trip it. |
 | `max-gap-blocks` | api | `64` | Most execution blocks the deposit gap walk follows before it gives up and marks the gap invalid. |
 | `execution-poll` | api | `2s` | How often `api` polls the execution head to refresh the deposit gap. |
 | `max-deposit-lag` | api | `10m` | How old the deposit cursor's block may be before `eth1/{address}` returns 503. |
 | `cors-origins` | api | `*` | Allowed origins. The data is public, so `*` is the default. |
-| `execution-url` | both | — (required) | Execution node JSON-RPC URL (HTTP or WebSocket). For `api`, it feeds the deposit gap and should be the execution node paired with `beacon-url`. |
-| `confirmations` | deposit-indexer | `12` | Blocks to stay behind head. |
-| `rewind` | deposit-indexer | `64` | Blocks to delete and re-index after a detected reorg. |
-| `log-range` | deposit-indexer | `2000` | Blocks per `eth_getLogs` call (halved on error). |
-| `chain-id`, `deposit-contract`, `start-block`, `genesis-fork-version` | deposit-indexer | from `network` | Overrides for the presets. |
+| `execution-url` | both | — (required) | **Existing** for `deposit-indexer`. Execution node JSON-RPC URL (HTTP or WebSocket). For `api`, it feeds the deposit gap and should be the execution node paired with `beacon-url`. |
+| `confirmations` | deposit-indexer | `12` | **Existing.** Blocks to stay behind head. |
+| `execution-header` | deposit-indexer | none | **Existing.** Extra `"Name: value"` headers for the execution node, like `beacon-header`. A credential. |
+| `poll-interval` | deposit-indexer | `12s` | **Existing.** Wait when caught up, and after an error. |
+| `session-timeout` | deposit-indexer | `1m` | **Existing.** How long Postgres keeps the indexer lock after the indexer goes silent, before a standby can take over. At least `4s`; the indexer pings every quarter of it. |
+| `rewind` | deposit-indexer | `64` | **Existing.** Blocks to delete and re-index after a detected reorg. |
+| `log-range` | deposit-indexer | `2000` | **Existing.** Blocks per `eth_getLogs` call (halved on error). |
+| `chain-id`, `deposit-contract`, `start-block`, `genesis-fork-version` | deposit-indexer | from `network` | **Existing.** Overrides for the presets. |
 
 **Credentials:** `beacon-header` may hold an API key; set it through
 `LAUNCHPAD_BEACON_HEADER`. `database-url` contains the password. Set it through
@@ -895,16 +933,11 @@ Suggested order, one commit (or PR) each:
    for `api`, the gap walk and refresh, and `validator/{pubkeys}/deposits` with the gap 503
    (see [Deposit gap](#deposit-gap-the-double-deposit-check)). Include the
    tests listed there, and a check against the Hoodi case.
-3. **Postgres and migrations.** Add `internal/store`, `database-url`, `network`, the
-   `0001_deposits.sql` migration, and apply-on-startup under an advisory lock
-   (see [Migrations](#migrations)). Test against a real Postgres, e.g. in
-   Docker.
-   - Behind, up to date and ahead.
-   - Two processes migrating at once.
-4. **Deposit indexer.** `execution-url` and the indexer settings, network
-   presets, decoding, backfill, follow, reorg handling and the cursor. Test against a fake JSON-RPC server, then on Hoodi.
-5. **Signature verification** (`valid_signature`), with the test vectors
-   above.
+3. **Postgres and migrations.** Done.
+4. **Deposit indexer.** Done, tested with a fake execution node and run on
+   Mainnet. Still to do: a run on Hoodi, which runs Gloas.
+5. **Signature verification** (`valid_signature`). Done, with real Mainnet
+   deposits as test vectors.
 6. **`validator/eth1/{address}`** with the cursor freshness 503.
 7. **Operations.**
    - CORS (the browser calls the API directly)

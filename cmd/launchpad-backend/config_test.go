@@ -158,3 +158,87 @@ func TestBadBeaconHeaderIsNotEchoed(t *testing.T) {
 		}
 	}
 }
+
+// loadIndexerConfig runs the deposit-indexer subcommand with args and
+// returns the config it would have started with.
+func loadIndexerConfig(t *testing.T, args ...string) (depositIndexerConfig, error) {
+	t.Helper()
+	var got depositIndexerConfig
+	cmd := newRootCmd(
+		func(context.Context, *slog.Logger, apiConfig) error { return nil },
+		func(_ context.Context, _ *slog.Logger, cfg depositIndexerConfig) error { got = cfg; return nil },
+	)
+	cmd.SetArgs(append([]string{"deposit-indexer"}, args...))
+	err := cmd.ExecuteContext(context.Background())
+	return got, err
+}
+
+func TestDepositIndexerConfig(t *testing.T) {
+	t.Setenv("LAUNCHPAD_DATABASE_URL", "postgres://indexer@db/launchpad")
+	t.Setenv("LAUNCHPAD_EXECUTION_HEADER", "X-API-Key: secret")
+	cfg, err := loadIndexerConfig(t, "--network", "hoodi", "--execution-url", "http://el:8545", "--start-block", "100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Network != "hoodi" || cfg.DatabaseURL != "postgres://indexer@db/launchpad" || cfg.ExecutionURL != "http://el:8545" ||
+		cfg.StartBlock != "100" || cfg.ChainID != "" {
+		t.Errorf("config %+v", cfg)
+	}
+	if cfg.Confirmations != 12 || cfg.Rewind != 64 || cfg.LogRange != 2000 || cfg.PollInterval != 12*time.Second ||
+		cfg.DatabaseMaxConns != 4 || cfg.SessionTimeout != time.Minute {
+		t.Errorf("defaults %+v", cfg)
+	}
+	if h, err := parseHeaders("execution-header", cfg.ExecutionHeaders); err != nil || h["X-API-Key"] != "secret" {
+		t.Errorf("headers %v, %v", h, err)
+	}
+}
+
+func TestDepositIndexerConfigBeaconWithoutNetwork(t *testing.T) {
+	t.Setenv("LAUNCHPAD_BEACON_HEADER", "X-API-KEY: secret")
+	cfg, err := loadIndexerConfig(t, "--beacon-url", "http://cl:5052", "--database-url", "postgres://x", "--execution-url", "http://el")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Network != "" || cfg.BeaconURL != "http://cl:5052" {
+		t.Errorf("config %+v", cfg)
+	}
+	if h, err := parseHeaders("beacon-header", cfg.BeaconHeaders); err != nil || h["X-API-KEY"] != "secret" {
+		t.Errorf("headers %v, %v", h, err)
+	}
+}
+
+func TestDepositIndexerConfigErrors(t *testing.T) {
+	ok := []string{"--network", "mainnet", "--database-url", "postgres://x", "--execution-url", "http://el"}
+	tests := []struct {
+		name string
+		drop string
+		add  []string
+		want string
+	}{
+		{"no network or beacon", "--network", nil, "network or beacon-url is required"},
+		{"no database", "--database-url", nil, "database-url is required"},
+		{"bad beacon header", "", []string{"--beacon-header", "secret"}, "beacon-header 1"},
+		{"no execution url", "--execution-url", nil, "execution-url is required"},
+		{"one connection", "", []string{"--database-max-conns", "1"}, "database-max-conns must be at least 2"},
+		{"short session timeout", "", []string{"--session-timeout", "1s"}, "session-timeout must be at least 4s"},
+		{"zero log range", "", []string{"--log-range", "0"}, "log-range"},
+		{"bad header", "", []string{"--execution-header", "secret"}, "execution-header 1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var args []string
+			for i := 0; i < len(ok); i += 2 {
+				if ok[i] != tt.drop {
+					args = append(args, ok[i], ok[i+1])
+				}
+			}
+			_, err := loadIndexerConfig(t, append(args, tt.add...)...)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error %v, want %q", err, tt.want)
+			}
+			if err != nil && strings.Contains(err.Error(), "secret") {
+				t.Errorf("error echoes a header value: %v", err)
+			}
+		})
+	}
+}

@@ -5,16 +5,67 @@
 # (also gitignored). For example:
 #
 #   BEACON_URL=https://beacon.example.com
-#   RPC_API_KEY=...   # only if a LAUNCHPAD_BEACON_HEADER line uses it
+#   EL_URL=https://execution.example.com
+#   RPC_API_KEY=...                 # only if you uncomment the *_HEADER lines
+#   POSTGRES_PASSWORD=...           # superuser, local only
+#   INDEXER_DB_PASSWORD=...
+#   API_DB_PASSWORD=...
 #
 # Any setting from config.example.yaml can be added as a LAUNCHPAD_*
 # variable under `environment`.
 
 services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: launchpad
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      # Read by init-roles.sh, which creates the indexer and api users the
+      # first time the data volume is initialised.
+      INDEXER_DB_PASSWORD: ${INDEXER_DB_PASSWORD:?set INDEXER_DB_PASSWORD in .env}
+      API_DB_PASSWORD: ${API_DB_PASSWORD:?set API_DB_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres/init-roles.sh:/docker-entrypoint-initdb.d/init-roles.sh:ro
+    # Reachable from the host for psql and tests, but not from other machines.
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d launchpad"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  deposit-indexer:
+    build: .
+    command: ["deposit-indexer"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      LAUNCHPAD_NETWORK: mainnet
+      # The password comes from PGPASSWORD, so it is not in the URL.
+      LAUNCHPAD_DATABASE_URL: postgres://indexer@postgres:5432/launchpad?sslmode=disable
+      PGPASSWORD: ${INDEXER_DB_PASSWORD:?set INDEXER_DB_PASSWORD in .env}
+      # Keep it small: Postgres allows 100 connections by default.
+      LAUNCHPAD_DATABASE_MAX_CONNS: 4
+      LAUNCHPAD_EXECUTION_URL: ${EL_URL:?set EL_URL in .env}
+      # Uncomment the *_HEADER lines if your nodes need an API key.
+      # LAUNCHPAD_EXECUTION_HEADER: "Authorization: Bearer ${RPC_API_KEY:?set RPC_API_KEY in .env}"
+      # Optional: checks the network against the beacon node at startup.
+      LAUNCHPAD_BEACON_URL: ${BEACON_URL:?set BEACON_URL in .env}
+      # LAUNCHPAD_BEACON_HEADER: "Authorization: Bearer ${RPC_API_KEY:?set RPC_API_KEY in .env}"
+      LAUNCHPAD_LOG_LEVEL: info
+
   api:
     build: .
     command: ["api"]
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "8080:8080"
     environment:
@@ -22,8 +73,13 @@ services:
       # Sent with every beacon node request. Uncomment it if your node needs
       # an API key.
       # LAUNCHPAD_BEACON_HEADER: "Authorization: Bearer ${RPC_API_KEY:?set RPC_API_KEY in .env}"
+      # Read-only user. api doesn't read Postgres yet: it will for
+      # validator/eth1/{address}.
+      LAUNCHPAD_DATABASE_URL: postgres://api@postgres:5432/launchpad?sslmode=disable
+      PGPASSWORD: ${API_DB_PASSWORD:?set API_DB_PASSWORD in .env}
       LAUNCHPAD_LOG_LEVEL: info
     # A Mainnet index needs about 1-2 GB while a new one is being built.
     mem_limit: 3g
 
-  # deposit-indexer is not implemented yet.
+volumes:
+  pgdata:
