@@ -1,0 +1,7 @@
+# Keep secrets, VCS data and local files out of the build context.
+.env
+.git
+.claude
+docker-compose.yaml
+/launchpad-backend
+*.swp

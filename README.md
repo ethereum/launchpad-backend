@@ -18,6 +18,14 @@ Settings come from flags, `LAUNCHPAD_*` environment variables or a YAML file
 (`--config`); see [config.example.yaml](config.example.yaml). The API is
 described in [openapi.yaml](openapi.yaml).
 
+### Docker
+
+```sh
+cp docker-compose.example.yaml docker-compose.yaml
+# put BEACON_URL (and RPC_API_KEY, if your node needs one) in .env
+docker compose up --build
+```
+
 ## Contributing
 
 Read [DESIGN.md](DESIGN.md) and [CLAUDE.md](CLAUDE.md) first.

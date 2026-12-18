@@ -69,7 +69,7 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | Deposit signature verification | Not started. |
 | Deposit-backed handler (`validator/eth1/{address}`) | Not started. |
 | CI (GitHub Actions, golangci-lint) | Not started. |
-| Container image and ghcr releases | Not started. |
+| Container image and ghcr releases | `Dockerfile` and `docker-compose.example.yaml` done and run against Mainnet. Release workflow and ghcr publishing not started. |
 | CORS, health checks, Prometheus metrics | Not started. |
 | Tested against a real beacon or execution node | No. |
 
@@ -282,13 +282,15 @@ validators, 2 cores):
 | Decode the SSZ (`fulu.BeaconState.UnmarshalSSZ`) | 0.3 s (0.7 s cold) |
 | Build the `pubkey → validator index` map | 0.45–0.58 s |
 | `BuildIndex` (pubkey map, credential maps, aggregates) | 1.0–1.1 s |
+| Fetch the head state over the internet, from the Docker image (December 2026, `mainnet.ebeacon.ethnodeops.xyz`) | 19.8 s, 20.8 s to a published index |
 
 Heap with the raw bytes, the decoded state and the map was about 1 GB. After
 `BuildIndex`, with the raw bytes and the rest of the state collected, the heap
 is 699 MiB: one index. `TestBuildIndexFromStateFile` reproduces these numbers
 when `LAUNCHPAD_TEST_STATE` names a Fulu state file. A head
 event to a published index takes about 5.5 s, so near the node the index
-trails the head by at most one slot. Fetch the state as SSZ: JSON is several
+trails the head by at most one slot. Over the internet it trails by about two
+slots, so run `api` near its beacon node and set `max-index-lag` accordingly. Fetch the state as SSZ: JSON is several
 times larger and much slower to encode and parse.
 
 **Each index builds its own pubkey map.** Reusing the previous index's map
@@ -774,6 +776,7 @@ with the work that needs them.
 | `listen` | api | `:8080` | **Existing.** |
 | `beacon-url` | api | `http://localhost:5052` | **Existing.** |
 | `state-timeout` | api | `2m` | **Existing.** |
+| `beacon-header` | api | none | **Existing.** Extra `"Name: value"` headers for beacon node requests, e.g. an API key. Repeatable; comma-separated in `LAUNCHPAD_BEACON_HEADER`. A credential: errors never quote it and it is never logged. |
 | `max-index-lag` | api | `4` | Slots the beacon index may trail the wall clock before `/readyz` returns 503. Set it from measurements near the production node. |
 | `max-gap-age` | api | `36s` | How old the deposit gap's execution head may be before the deposits endpoint returns 503. Three slots, so one or two missed slots don't trip it. |
 | `max-gap-blocks` | api | `64` | Most execution blocks the deposit gap walk follows before it gives up and marks the gap invalid. |
@@ -786,7 +789,8 @@ with the work that needs them.
 | `log-range` | deposit-indexer | `2000` | Blocks per `eth_getLogs` call (halved on error). |
 | `chain-id`, `deposit-contract`, `start-block`, `genesis-fork-version` | deposit-indexer | from `network` | Overrides for the presets. |
 
-**Credentials:** `database-url` contains the password. Set it through
+**Credentials:** `beacon-header` may hold an API key; set it through
+`LAUNCHPAD_BEACON_HEADER`. `database-url` contains the password. Set it through
 `LAUNCHPAD_DATABASE_URL` (e.g. from a secret store) rather than a flag, which
 shows up in process listings. Never write it to logs: log the host and
 database only. pgx also reads the standard `PG*` variables, so a deployment
