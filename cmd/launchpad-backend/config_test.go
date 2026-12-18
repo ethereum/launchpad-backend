@@ -261,3 +261,16 @@ func TestDepositIndexerConfigErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestVersion(t *testing.T) {
+	var out strings.Builder
+	cmd := newRootCmd(nil, nil)
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"version"})
+	if err := cmd.ExecuteContext(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); got != version+"\n" {
+		t.Fatalf("version printed %q, want %q", got, version+"\n")
+	}
+}

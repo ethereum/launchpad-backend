@@ -169,7 +169,12 @@ func newRootCmd(api apiRunner, depositIndexer depositIndexerRunner) *cobra.Comma
 	pf.String("log-level", "info", "log level: debug, info, warn or error")
 	pf.String("metrics-listen", ":9090", "address for Prometheus /metrics, kept off the public network; empty disables it")
 
-	root.AddCommand(newAPICmd(api), newDepositIndexerCmd(depositIndexer))
+	root.AddCommand(newAPICmd(api), newDepositIndexerCmd(depositIndexer), &cobra.Command{
+		Use:   "version",
+		Short: "Print the version",
+		Args:  cobra.NoArgs,
+		Run:   func(cmd *cobra.Command, _ []string) { cmd.Println(version) },
+	})
 	return root
 }
 
