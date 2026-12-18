@@ -859,14 +859,17 @@ can leave the password out of the URL and set `PGPASSWORD` instead.
 cmd/launchpad-backend/   main, cobra commands, config loading, mode runners
 internal/api/            generated server (api.gen.go), handlers (server.go), validation
 internal/beacon/         head follower and in-memory index
+internal/deposit/        deposit log decoding, signature verification
+internal/depositindexer/ the deposit indexer's follow loop
+internal/execution/      execution node JSON-RPC client (both modes)
+internal/network/        network presets
+internal/store/          Postgres, migrations
 docs/                    beaconcha.in audit
 openapi.yaml             API contract (edit this, then go generate)
 config.example.yaml      every config key, with defaults
 ```
 
-Expected additions: `internal/deposit/` (log decoding, signature
-verification), `internal/store/` (Postgres, migrations) and
-`internal/depositindexer/` (the follow loop).
+Expected addition: `internal/gap/` (the deposit gap).
 
 - **Build and test:** `go build ./...`, `go vet ./...` and
   `go test -race ./...`. Go 1.26 is required; with `GOTOOLCHAIN=auto` (the
@@ -948,7 +951,7 @@ Suggested order, one commit (or PR) each:
    first index.
 2a. **Deposit gap and the deposits endpoint.** The index fields are done
    (pending deposit and builder pubkeys, coverage hash, optimistic flag).
-   Still to do: a shared execution client (`internal/execution`), `execution-url`
+   The shared execution client (`internal/execution`) is done. Still to do: `execution-url`
    for `api`, the gap walk and refresh, and `validator/{pubkeys}/deposits` with the gap 503
    (see [Deposit gap](#deposit-gap-the-double-deposit-check)). Include the
    tests listed there, and a check against the Hoodi case.

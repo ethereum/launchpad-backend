@@ -10,6 +10,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/ethereum/launchpad-backend/internal/depositindexer"
+	"github.com/ethereum/launchpad-backend/internal/execution"
 	"github.com/ethereum/launchpad-backend/internal/network"
 	"github.com/ethereum/launchpad-backend/internal/store"
 )
@@ -49,7 +50,7 @@ func runDepositIndexer(ctx context.Context, log *slog.Logger, cfg depositIndexer
 		return err
 	}
 
-	el, err := depositindexer.DialRPC(ctx, cfg.ExecutionURL, headers, newHTTPClient(30*time.Second), cfg.ExecutionTimeout)
+	el, err := execution.DialRPC(ctx, cfg.ExecutionURL, headers, newHTTPClient(30*time.Second), cfg.ExecutionTimeout)
 	if err != nil {
 		return err
 	}
