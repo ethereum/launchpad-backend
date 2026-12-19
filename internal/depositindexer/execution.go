@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ethereum/go-ethereum/rpc"
 )
@@ -50,12 +51,15 @@ const batchSize = 200
 
 // RPC is an Execution backed by a JSON-RPC endpoint.
 type RPC struct {
-	c *rpc.Client
+	c       *rpc.Client
+	timeout time.Duration
 }
 
 // DialRPC connects to an execution node. headers are sent with every
 // request, e.g. an API key. client, if not nil, makes the HTTP requests.
-func DialRPC(ctx context.Context, url string, headers map[string]string, client *http.Client) (*RPC, error) {
+// timeout, if positive, bounds each call (each batch, for batched calls),
+// so a hung node can't stall the caller.
+func DialRPC(ctx context.Context, url string, headers map[string]string, client *http.Client, timeout time.Duration) (*RPC, error) {
 	opts := make([]rpc.ClientOption, 0, len(headers)+1)
 	if client != nil {
 		opts = append(opts, rpc.WithHTTPClient(client))
@@ -68,7 +72,27 @@ func DialRPC(ctx context.Context, url string, headers map[string]string, client 
 		// The URL may carry a key in its path or query: don't quote it.
 		return nil, fmt.Errorf("connect to execution node: %w", err)
 	}
-	return &RPC{c: c}, nil
+	return &RPC{c: c, timeout: timeout}, nil
+}
+
+// call bounds ctx by the call timeout.
+func (r *RPC) call(ctx context.Context) (context.Context, context.CancelFunc) {
+	if r.timeout <= 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, r.timeout)
+}
+
+func (r *RPC) callContext(ctx context.Context, result any, method string, args ...any) error {
+	ctx, cancel := r.call(ctx)
+	defer cancel()
+	return r.c.CallContext(ctx, result, method, args...)
+}
+
+func (r *RPC) batchCallContext(ctx context.Context, batch []rpc.BatchElem) error {
+	ctx, cancel := r.call(ctx)
+	defer cancel()
+	return r.c.BatchCallContext(ctx, batch)
 }
 
 // Close closes the connection.
@@ -77,7 +101,7 @@ func (r *RPC) Close() { r.c.Close() }
 // ChainID implements Execution.
 func (r *RPC) ChainID(ctx context.Context) (uint64, error) {
 	var s string
-	if err := r.c.CallContext(ctx, &s, "eth_chainId"); err != nil {
+	if err := r.callContext(ctx, &s, "eth_chainId"); err != nil {
 		return 0, fmt.Errorf("eth_chainId: %w", err)
 	}
 	return parseQuantity(s)
@@ -86,7 +110,7 @@ func (r *RPC) ChainID(ctx context.Context) (uint64, error) {
 // BlockNumber implements Execution.
 func (r *RPC) BlockNumber(ctx context.Context) (uint64, error) {
 	var s string
-	if err := r.c.CallContext(ctx, &s, "eth_blockNumber"); err != nil {
+	if err := r.callContext(ctx, &s, "eth_blockNumber"); err != nil {
 		return 0, fmt.Errorf("eth_blockNumber: %w", err)
 	}
 	return parseQuantity(s)
@@ -127,7 +151,7 @@ func (r *RPC) Headers(ctx context.Context, numbers []uint64) ([]Header, error) {
 		for i, n := range chunk {
 			batch[i] = rpc.BatchElem{Method: "eth_getBlockByNumber", Args: []any{quantity(n), false}, Result: &raws[i]}
 		}
-		if err := r.c.BatchCallContext(ctx, batch); err != nil {
+		if err := r.batchCallContext(ctx, batch); err != nil {
 			return nil, fmt.Errorf("eth_getBlockByNumber batch: %w", err)
 		}
 		for i, el := range batch {
@@ -168,7 +192,7 @@ func (r *RPC) Logs(ctx context.Context, contract [20]byte, topic [32]byte, from,
 		"topics":    []string{"0x" + hex.EncodeToString(topic[:])},
 	}
 	var raws []rawLog
-	if err := r.c.CallContext(ctx, &raws, "eth_getLogs", filter); err != nil {
+	if err := r.callContext(ctx, &raws, "eth_getLogs", filter); err != nil {
 		return nil, fmt.Errorf("eth_getLogs %d-%d: %w", from, to, err)
 	}
 	out := make([]Log, len(raws))
@@ -209,7 +233,7 @@ func (r *RPC) Senders(ctx context.Context, txs [][32]byte) ([][20]byte, error) {
 		for i, h := range chunk {
 			batch[i] = rpc.BatchElem{Method: "eth_getTransactionByHash", Args: []any{"0x" + hex.EncodeToString(h[:])}, Result: &raws[i]}
 		}
-		if err := r.c.BatchCallContext(ctx, batch); err != nil {
+		if err := r.batchCallContext(ctx, batch); err != nil {
 			return nil, fmt.Errorf("eth_getTransactionByHash batch: %w", err)
 		}
 		for i, el := range batch {

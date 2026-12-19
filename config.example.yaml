@@ -32,6 +32,7 @@ database-url: "" # required
 database-max-conns: 4 # at least 2; overrides pool_max_conns in database-url
 execution-url: "" # execution node JSON-RPC URL (required)
 execution-header: [] # like beacon-header
+execution-timeout: 30s # longest one execution node call (or batch) may take
 confirmations: 12 # blocks to stay behind the execution head
 rewind: 64 # blocks to delete and re-index after a reorg
 log-range: 2000 # most blocks per eth_getLogs call (halved on error)

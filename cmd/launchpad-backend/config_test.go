@@ -185,7 +185,7 @@ func TestDepositIndexerConfig(t *testing.T) {
 		t.Errorf("config %+v", cfg)
 	}
 	if cfg.Confirmations != 12 || cfg.Rewind != 64 || cfg.LogRange != 2000 || cfg.PollInterval != 12*time.Second ||
-		cfg.DatabaseMaxConns != 4 || cfg.SessionTimeout != time.Minute {
+		cfg.DatabaseMaxConns != 4 || cfg.SessionTimeout != time.Minute || cfg.ExecutionTimeout != 30*time.Second {
 		t.Errorf("defaults %+v", cfg)
 	}
 	if h, err := parseHeaders("execution-header", cfg.ExecutionHeaders); err != nil || h["X-API-Key"] != "secret" {
@@ -222,6 +222,7 @@ func TestDepositIndexerConfigErrors(t *testing.T) {
 		{"one connection", "", []string{"--database-max-conns", "1"}, "database-max-conns must be at least 2"},
 		{"short session timeout", "", []string{"--session-timeout", "1s"}, "session-timeout must be at least 4s"},
 		{"zero log range", "", []string{"--log-range", "0"}, "log-range"},
+		{"zero execution timeout", "", []string{"--execution-timeout", "0s"}, "execution-timeout must be positive"},
 		{"bad header", "", []string{"--execution-header", "secret"}, "execution-header 1"},
 	}
 	for _, tt := range tests {

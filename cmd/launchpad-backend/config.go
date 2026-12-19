@@ -69,6 +69,8 @@ type depositIndexerConfig struct {
 	// ExecutionHeaders are "Name: value" headers for the execution node,
 	// e.g. an API key. Never log them.
 	ExecutionHeaders []string `mapstructure:"execution-header"`
+	// ExecutionTimeout bounds each execution node call.
+	ExecutionTimeout time.Duration `mapstructure:"execution-timeout"`
 	// BeaconURL, if set, is a beacon node to check the network against.
 	BeaconURL string `mapstructure:"beacon-url"`
 	// BeaconHeaders are like apiConfig's. Never log them.
@@ -103,6 +105,9 @@ func (c depositIndexerConfig) validate() error {
 	}
 	if c.ExecutionURL == "" {
 		return errors.New("execution-url is required")
+	}
+	if c.ExecutionTimeout <= 0 {
+		return errors.New("execution-timeout must be positive")
 	}
 	if c.LogRange == 0 {
 		return errors.New("log-range must be at least 1")
@@ -191,6 +196,7 @@ func newDepositIndexerCmd(run depositIndexerRunner) *cobra.Command {
 	f.Int32("database-max-conns", 4, "most Postgres connections to open (at least 2); overrides pool_max_conns in database-url")
 	f.String("execution-url", "", "execution node JSON-RPC URL (required)")
 	f.StringArray("execution-header", nil, `extra header for execution node requests, "Name: value"; repeatable (env: comma-separated)`)
+	f.Duration("execution-timeout", 30*time.Second, "longest one execution node call (or batch) may take; a timed-out eth_getLogs halves the range")
 	f.Uint64("confirmations", 12, "blocks to stay behind the execution head")
 	f.Uint64("rewind", 64, "blocks to delete and re-index after a reorg")
 	f.Uint64("log-range", 2000, "most blocks per eth_getLogs call (halved when the node rejects a range)")

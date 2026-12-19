@@ -91,7 +91,7 @@ func TestExecutionRPCRedirects(t *testing.T) {
 	ctx := context.Background()
 	headers := map[string]string{"X-API-Key": "secret"}
 	chainID := func(path string) (uint64, error) {
-		el, err := depositindexer.DialRPC(ctx, origin.URL+path, headers, newHTTPClient(time.Second))
+		el, err := depositindexer.DialRPC(ctx, origin.URL+path, headers, newHTTPClient(time.Second), time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}

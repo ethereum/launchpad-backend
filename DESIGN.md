@@ -821,6 +821,7 @@ with the work that needs them.
 | `execution-url` | both | — (required) | **Existing** for `deposit-indexer`. Execution node JSON-RPC URL (HTTP or WebSocket). For `api`, it feeds the deposit gap and should be the execution node paired with `beacon-url`. |
 | `confirmations` | deposit-indexer | `12` | **Existing.** Blocks to stay behind head. |
 | `execution-header` | deposit-indexer | none | **Existing.** Extra `"Name: value"` headers for the execution node, like `beacon-header`. A credential. |
+| `execution-timeout` | deposit-indexer | `30s` | **Existing.** Longest one execution node call, or one batch, may take. A hung node then fails the call instead of stalling the loop while the keepalive holds the lock; a timed-out `eth_getLogs` halves the range like any other error. |
 | `poll-interval` | deposit-indexer | `12s` | **Existing.** Wait when caught up, and after an error. |
 | `session-timeout` | deposit-indexer | `1m` | **Existing.** How long Postgres keeps the indexer lock after the indexer goes silent, before a standby can take over. At least `4s`; the indexer pings every quarter of it. |
 | `rewind` | deposit-indexer | `64` | **Existing.** Blocks to delete and re-index after a detected reorg. |
