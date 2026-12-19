@@ -936,9 +936,9 @@ before merging. CI checks:
 - **cgo:** the BLS library needs it; the Ubuntu runners have a C compiler.
 - **Hardening:** pin third-party actions to commit SHAs, and give workflows
   the least `permissions` they need (`contents: read` for CI).
-- **CodeQL** (`.github/workflows/codeql.yml`) analyses the Go code on pull
-  requests, pushes to `main` and weekly. On a private repository it needs
-  GitHub Code Security enabled in the repository settings.
+- **CodeQL** runs through GitHub's default setup (Code Security, enabled in
+  the repository settings) on pull requests and pushes to `main`. There is
+  no CodeQL workflow file: GitHub refuses one alongside the default setup.
 - **Dependabot** (`.github/dependabot.yml`) proposes weekly updates for Go
   modules, GitHub Actions and the Dockerfile's base images, grouping minor
   and patch updates. Dependabot alerts and security updates are enabled in
