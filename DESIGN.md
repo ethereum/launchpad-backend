@@ -182,7 +182,13 @@ conventions in its `info.description` apply everywhere. In brief:
     `execution_optimistic` flag differs from the index's: then a copy of the
     index with the new flag is published, without fetching the state (see
     [Health and readiness](#health-and-readiness)).
-  - `"head"` is fetched by name only at startup.
+  - At startup, before any head event, the indexer reads the head block's
+    header (`/eth/v1/beacon/headers/head`) for its state root and slot, so
+    every state is fetched by root.
+  - A missing state, or a state whose slot differs from the head event's,
+    counts as a failed fetch and is not published. Publishing it would
+    record the wrong state under the event's root, and a repeat of that
+    root would then be skipped.
 - A new `*Index` is published with `atomic.Pointer.Store`. A failed fetch or
   build is logged and leaves the previous index in place.
 - `Indexer.Current()` returns the latest index, or `nil` before the first

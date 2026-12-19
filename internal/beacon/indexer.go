@@ -17,6 +17,7 @@ import (
 
 // Client is the subset of a beacon node client the Indexer needs.
 type Client interface {
+	eth2client.BeaconBlockHeadersProvider
 	eth2client.BeaconStateProvider
 	eth2client.EventsProvider
 	eth2client.SpecProvider
@@ -183,39 +184,60 @@ func (i *Indexer) notify() {
 	}
 }
 
+// target is a state to index: its root and slot, and whether the beacon
+// node called it optimistic.
+type target struct {
+	root       phase0.Root
+	slot       phase0.Slot
+	optimistic bool
+}
+
+// update indexes the newest head, if it isn't indexed already. At startup,
+// before any head event, it reads the head block's header and indexes that
+// block's state, so every state is fetched by root and checked against its
+// slot.
 func (i *Indexer) update(ctx context.Context) {
 	cur := i.current.Load()
-	stateID := "head"
-	var stateRoot phase0.Root
-	optimistic := false
-	if ev := i.latestHead.Swap(nil); ev != nil {
-		stateRoot = ev.State
-		optimistic = ev.ExecutionOptimistic
-		stateID = stateRoot.String()
-		if cur != nil && cur.StateRoot == stateRoot {
+	var t target
+	switch ev := i.latestHead.Swap(nil); {
+	case ev != nil:
+		t = target{root: ev.State, slot: ev.Slot, optimistic: ev.ExecutionOptimistic}
+		if cur != nil && cur.StateRoot == t.root {
 			// Same state, but the beacon node may have finished (or
 			// undone) validating its execution payload. Publish a copy with
 			// the new flag: a published Index is never changed, and the
 			// copy shares its read-only contents.
-			if cur.Optimistic != optimistic {
+			if cur.Optimistic != t.optimistic {
 				next := *cur
-				next.Optimistic = optimistic
+				next.Optimistic = t.optimistic
 				i.publish(&next)
-				i.log.Info("beacon state optimistic status changed", "slot", next.Slot, "optimistic", optimistic)
+				i.log.Info("beacon state optimistic status changed", "slot", next.Slot, "optimistic", t.optimistic)
 			}
 			return
 		}
-	} else if cur != nil {
+	case cur != nil:
 		// A head that arrived during the previous update was already
 		// picked up by it, leaving a wake-up with nothing new to index.
-		// "head" is only fetched by name at startup.
 		return
+	default:
+		var err error
+		if t, err = i.headTarget(ctx); err != nil {
+			if ctx.Err() == nil {
+				i.metrics.failures.Inc()
+				i.log.Error("read head block header", "err", err)
+			}
+			return
+		}
 	}
 
+	stateID := t.root.String()
 	start := time.Now()
 	fetchCtx, cancel := context.WithTimeout(ctx, i.fetchTimeout)
 	defer cancel()
 	resp, err := i.client.BeaconState(fetchCtx, &api.BeaconStateOpts{State: stateID})
+	if err == nil && (resp == nil || resp.Data == nil) {
+		err = errors.New("beacon node returned no state")
+	}
 	if err != nil {
 		if ctx.Err() == nil {
 			i.metrics.failures.Inc()
@@ -226,7 +248,12 @@ func (i *Indexer) update(ctx context.Context) {
 	fetched := time.Since(start)
 	i.metrics.seconds.WithLabelValues("fetch").Observe(fetched.Seconds())
 
-	idx, err := BuildIndex(resp.Data, stateRoot, i.slotsPerEpoch)
+	idx, err := BuildIndex(resp.Data, t.root, i.slotsPerEpoch)
+	if err == nil && idx.Slot != t.slot {
+		// Publishing it would record the wrong state under this root, and
+		// a repeat of the root would then be skipped.
+		err = fmt.Errorf("state is for slot %d, want slot %d", idx.Slot, t.slot)
+	}
 	if err != nil {
 		i.metrics.failures.Inc()
 		i.log.Error("build beacon index", "state", stateID, "err", err)
@@ -235,9 +262,7 @@ func (i *Indexer) update(ctx context.Context) {
 	i.metrics.seconds.WithLabelValues("build").Observe((time.Since(start) - fetched).Seconds())
 	// Set before publishing: a published Index is never changed.
 	idx.SlotDuration = i.slotDuration
-	// The head event says whether its state is optimistic. The state
-	// fetched by name at startup has no event; the response may carry it.
-	idx.Optimistic = optimistic || resp.Metadata["Eth-Execution-Optimistic"] == "true" || resp.Metadata["execution_optimistic"] == true
+	idx.Optimistic = t.optimistic || resp.Metadata["Eth-Execution-Optimistic"] == "true" || resp.Metadata["execution_optimistic"] == true
 	i.publish(idx)
 	i.log.Info("indexed beacon state",
 		"slot", idx.Slot,
@@ -246,4 +271,24 @@ func (i *Indexer) update(ctx context.Context) {
 		"pending_deposits", len(idx.pendingDeposits),
 		"fetch", fetched.Round(time.Millisecond),
 		"total", time.Since(start).Round(time.Millisecond))
+}
+
+// headTarget reads the head block's header: its state root and slot, and
+// whether the beacon node calls it optimistic.
+func (i *Indexer) headTarget(ctx context.Context) (target, error) {
+	ctx, cancel := context.WithTimeout(ctx, i.fetchTimeout)
+	defer cancel()
+	resp, err := i.client.BeaconBlockHeader(ctx, &api.BeaconBlockHeaderOpts{Block: "head"})
+	if err != nil {
+		return target{}, err
+	}
+	if resp == nil || resp.Data == nil || resp.Data.Header == nil || resp.Data.Header.Message == nil {
+		return target{}, errors.New("beacon node returned no head header")
+	}
+	m := resp.Data.Header.Message
+	return target{
+		root:       m.StateRoot,
+		slot:       m.Slot,
+		optimistic: resp.Metadata["execution_optimistic"] == true,
+	}, nil
 }

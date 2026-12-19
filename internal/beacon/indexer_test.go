@@ -22,7 +22,7 @@ import (
 )
 
 // fakeClient serves states whose slot is the first byte of the requested
-// state root. "head" is served as slot 1.
+// state root. The head block header names state root {1}, at slot 1.
 type fakeClient struct {
 	mu        sync.Mutex
 	head      func(context.Context, *apiv1.HeadEvent)
@@ -35,6 +35,18 @@ type fakeClient struct {
 	specFailures int
 	// optimistic marks the heads sendHead sends.
 	optimistic bool
+	// wrongSlot serves each state one slot later than its root says, and
+	// noState serves no state at all.
+	wrongSlot, noState bool
+}
+
+func (f *fakeClient) BeaconBlockHeader(_ context.Context, opts *api.BeaconBlockHeaderOpts) (*api.Response[*apiv1.BeaconBlockHeader], error) {
+	if opts.Block != "head" {
+		return nil, fmt.Errorf("unexpected block %q", opts.Block)
+	}
+	return &api.Response[*apiv1.BeaconBlockHeader]{Data: &apiv1.BeaconBlockHeader{
+		Header: &phase0.SignedBeaconBlockHeader{Message: &phase0.BeaconBlockHeader{Slot: 1, StateRoot: phase0.Root{1}}},
+	}}, nil
 }
 
 func (f *fakeClient) Spec(context.Context, *api.SpecOpts) (*api.Response[map[string]any], error) {
@@ -60,7 +72,7 @@ func (f *fakeClient) Events(_ context.Context, opts *api.EventsOpts) error {
 func (f *fakeClient) BeaconState(ctx context.Context, opts *api.BeaconStateOpts) (*api.Response[*spec.VersionedBeaconState], error) {
 	f.mu.Lock()
 	f.requested = append(f.requested, opts.State)
-	release, fail := f.release, f.fail
+	release, fail, wrongSlot, noState := f.release, f.fail, f.wrongSlot, f.noState
 	f.mu.Unlock()
 	if release != nil {
 		select {
@@ -72,13 +84,16 @@ func (f *fakeClient) BeaconState(ctx context.Context, opts *api.BeaconStateOpts)
 	if fail {
 		return nil, errors.New("boom")
 	}
-	slot := phase0.Slot(1)
-	if opts.State != "head" {
-		root, err := hex.DecodeString(strings.TrimPrefix(opts.State, "0x"))
-		if err != nil || len(root) != 32 {
-			return nil, fmt.Errorf("bad state id %q", opts.State)
-		}
-		slot = phase0.Slot(root[0])
+	if noState {
+		return &api.Response[*spec.VersionedBeaconState]{}, nil
+	}
+	root, err := hex.DecodeString(strings.TrimPrefix(opts.State, "0x"))
+	if err != nil || len(root) != 32 {
+		return nil, fmt.Errorf("bad state id %q", opts.State)
+	}
+	slot := phase0.Slot(root[0])
+	if wrongSlot {
+		slot++
 	}
 	return &api.Response[*spec.VersionedBeaconState]{Data: &spec.VersionedBeaconState{
 		Version: spec.DataVersionFulu,
@@ -139,10 +154,47 @@ func TestIndexesHeadOnStartupThenEachHead(t *testing.T) {
 	idx := start(t, f)
 	waitFor(t, "startup index", slotIs(idx, 1))
 
+	if got := idx.Current().StateRoot; got != (phase0.Root{1}) {
+		t.Errorf("startup state root %s, want the head header's", got)
+	}
+
 	f.sendHead(2)
 	waitFor(t, "slot 2", slotIs(idx, 2))
 	if got := idx.Current().StateRoot; got != (phase0.Root{2}) {
 		t.Errorf("state root %s", got)
+	}
+}
+
+// A state that doesn't match its head event is not published, so the
+// root is fetched again when it repeats.
+func TestRejectsWrongOrMissingStates(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		set  func(*fakeClient, bool)
+	}{
+		{"wrong slot", func(f *fakeClient, on bool) { f.wrongSlot = on }},
+		{"no state", func(f *fakeClient, on bool) { f.noState = on }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeClient{}
+			idx := start(t, f)
+			waitFor(t, "startup index", slotIs(idx, 1))
+
+			f.mu.Lock()
+			tt.set(f, true)
+			f.mu.Unlock()
+			f.sendHead(7)
+			waitFor(t, "rejected fetch", func() bool { return len(f.requests()) == 2 })
+
+			f.mu.Lock()
+			tt.set(f, false)
+			f.mu.Unlock()
+			f.sendHead(7)
+			waitFor(t, "slot 7", slotIs(idx, 7))
+			if got := idx.Current().StateRoot; got != (phase0.Root{7}) {
+				t.Errorf("state root %s", got)
+			}
+		})
 	}
 }
 
@@ -159,7 +211,7 @@ func TestCoalescesHeadsDuringFetch(t *testing.T) {
 	f.release <- struct{}{} // finish the one coalesced fetch
 	waitFor(t, "slot 5", slotIs(idx, 5))
 
-	want := []string{"head", phase0.Root{5}.String()}
+	want := []string{phase0.Root{1}.String(), phase0.Root{5}.String()}
 	got := f.requests()
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Errorf("requests %v, want %v", got, want)
