@@ -878,11 +878,13 @@ Decided. Every setting below is implemented (**Existing**).
 
 **Credentials:** `beacon-header` and `execution-header` may hold an API key;
 set them through `LAUNCHPAD_BEACON_HEADER` and `LAUNCHPAD_EXECUTION_HEADER`.
-Send keys as `Authorization: Bearer …` rather than a custom header such as
-`X-API-Key`: Go drops `Authorization` when a redirect goes to an unrelated
-host, which also covers the head event stream (see item 9 of
-[Remaining work](#remaining-work)). Beacon and execution requests also
-refuse redirects to another scheme or host. `database-url` contains the
+Beacon and execution requests refuse redirects to another scheme or host,
+so any header name is safe for them. The head event stream doesn't use that
+client yet (item 9 of [Remaining work](#remaining-work)), so send the beacon
+node's key as `Authorization: Bearer …`, which Go drops on a redirect to an
+unrelated host. The execution node can take whichever header its gateway
+expects, such as `X-API-Key`: eRPC reads `Authorization: Bearer` as a JWT,
+not as a secret key. `database-url` contains the
 password. Set it through
 `LAUNCHPAD_DATABASE_URL` (e.g. from a secret store) rather than a flag, which
 shows up in process listings. Never write it to logs: log the host and
@@ -1021,12 +1023,17 @@ Suggested order, one commit (or PR) each:
 9. **Head events follow redirects with our headers.** Beacon and execution
    requests use a client that refuses redirects to another scheme or host.
    go-eth2-client's event stream builds its own `http.Client`, so the head
-   event subscription still follows them. We send API keys as
+   event subscription still follows them. We send the beacon node's key as
    `Authorization: Bearer`, which Go drops on a redirect to an unrelated
    host, but not to a subdomain or to `http://` on the same host; a custom
    header such as `X-API-Key` would be kept on any redirect. Fix it in
    go-eth2-client (for example, use the client from `WithHTTPClient` for
    events too), then upgrade.
+10. **Execution key header.** The examples send the execution node's key as
+    `X-API-Key`, because the gateway in front of our execution nodes only
+    accepts that header. We have asked for it to pass `Authorization`
+    through, which eRPC accepts as `Basic` with the key as the password.
+    Once it does, switch the examples to `Authorization: Basic`.
 
 ## Open questions
 
