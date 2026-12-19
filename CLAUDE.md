@@ -18,7 +18,7 @@ go vet ./...
 go test -race ./...
 # store tests need Postgres, e.g. `docker compose up -d postgres`:
 LAUNCHPAD_TEST_DATABASE_URL=postgres://postgres:$POSTGRES_PASSWORD@localhost:5432/postgres?sslmode=disable go test -race ./internal/store
-golangci-lint run                   # config in .golangci.yml (once CI lands)
+golangci-lint run                   # config in .golangci.yml; CI pins v2.16.0
 go generate ./internal/api          # after any change to openapi.yaml
 npx @redocly/cli lint openapi.yaml  # spec must stay lint-clean
 ```

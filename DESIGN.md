@@ -68,7 +68,7 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | Deposit indexer and Postgres | Done: `internal/store` (goose migrations, cursor, rewind, indexer lock), `internal/depositindexer` (backfill, follow, reorgs, branch checks), network presets, and Postgres in `docker-compose.example.yaml`. Run against a Mainnet archive node (reth); a full backfill takes a few hours. |
 | Deposit signature verification | Done: `internal/deposit`, blst. Tested on real Mainnet deposits, valid and invalid. |
 | Deposit-backed handler (`validator/eth1/{address}`) | Not started. |
-| CI (GitHub Actions, golangci-lint) | Not started. |
+| CI (GitHub Actions, golangci-lint) | Done: `.github/workflows/ci.yml` and `.golangci.yml`. Releases not started. |
 | Container image and ghcr releases | `Dockerfile` and `docker-compose.example.yaml` done and run against Mainnet. Release workflow and ghcr publishing not started. |
 | CORS, health checks, Prometheus metrics | Not started. |
 | Tested against a real beacon or execution node | Yes: the beacon handlers and the deposit indexer, on Mainnet, through Compose. |
@@ -869,7 +869,7 @@ verification), `internal/store/` (Postgres, migrations) and
 
 Decided: GitHub Actions for both, in
 [`ethereum/launchpad-backend`](https://github.com/ethereum/launchpad-backend).
-Nothing exists yet.
+CI is built; releases are not.
 
 ### CI (`.github/workflows/ci.yml`)
 
@@ -878,8 +878,8 @@ before merging. CI checks:
 
 | Job | Checks |
 |---|---|
-| lint | `golangci-lint`, with the version pinned in the workflow and config in `.golangci.yml` (v2 format). Enable the standard set (`errcheck`, `govet`, `ineffassign`, `staticcheck`, `unused`) plus `gosec`, `errorlint`, `bodyclose`, `misspell` and `revive`, with `gofmt`/`goimports` as formatters. Exclude `internal/api/api.gen.go`. |
-| test | `go test -race ./...`, with a `postgres:17` service container and `TEST_DATABASE_URL` set, so the store and migration tests run. Those tests skip themselves when `TEST_DATABASE_URL` is unset, so `go test` still works locally without Postgres. |
+| lint | `golangci-lint`, with the version pinned in the workflow and config in `.golangci.yml` (v2 format). Enable the standard set (`errcheck`, `govet`, `ineffassign`, `staticcheck`, `unused`) plus `gosec`, `errorlint`, `bodyclose`, `misspell`, `revive` and `nolintlint` (every `//nolint` names its linter and gives a reason), with `gofmt`/`goimports` as formatters. Exclude `internal/api/api.gen.go`. |
+| test | `go test -race ./...`, with a `postgres:17` service container and `LAUNCHPAD_TEST_DATABASE_URL` set, so the store and migration tests run. Those tests skip themselves when it is unset, so `go test` still works locally without Postgres. |
 | generated | `go generate ./... && git diff --exit-code`: generated code matches `openapi.yaml`. |
 | tidy | `go mod tidy && git diff --exit-code` |
 | spec | `npx @redocly/cli@<pinned> lint openapi.yaml` |
@@ -920,10 +920,8 @@ to GitHub Container Registry:
 
 Suggested order, one commit (or PR) each:
 
-0. **CI.** `.github/workflows/ci.yml`, `.golangci.yml` and the Dockerfile
-   (see [CI and releases](#ci-and-releases)), fixing whatever golangci-lint
-   finds in the existing code. Do this first, so every later change is
-   checked.
+0. **CI.** Done: `.github/workflows/ci.yml` and `.golangci.yml` (see
+   [CI and releases](#ci-and-releases)). Releases are still to do.
 1. **Index contents.** Done, except the deposit-gap fields, which move to
    2a. Still to do: compare statuses with a beacon node's.
 2. **Beacon-backed handlers.** Done: `epoch/latest`, `ethstore/latest`

@@ -1,0 +1,32 @@
+version: "2"
+
+linters:
+  # The standard set (errcheck, govet, ineffassign, staticcheck, unused),
+  # plus these.
+  enable:
+    - bodyclose
+    - errorlint
+    - gosec
+    - misspell
+    - nolintlint
+    - revive
+  settings:
+    nolintlint:
+      # Every //nolint names its linter and says why.
+      require-specific: true
+      require-explanation: true
+  exclusions:
+    paths:
+      - internal/api/api.gen.go
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/ethereum/launchpad-backend
+  exclusions:
+    paths:
+      - internal/api/api.gen.go
