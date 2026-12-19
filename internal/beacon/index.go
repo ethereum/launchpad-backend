@@ -52,6 +52,12 @@ type Index struct {
 	Epoch phase0.Epoch
 	// GenesisTime is the chain's genesis time.
 	GenesisTime time.Time
+	// SlotDuration is the chain's slot length. Set by the Indexer; zero
+	// in an Index built by hand.
+	SlotDuration time.Duration
+	// Optimistic is whether the beacon node reported the state's execution
+	// payload as not yet verified. Set by the Indexer.
+	Optimistic bool
 
 	// ActiveValidators is the number of validators active at Epoch.
 	ActiveValidators uint64
@@ -241,3 +247,19 @@ func genesisTime(state *spec.VersionedBeaconState) (uint64, error) {
 	}
 	return 0, fmt.Errorf("no %s state", state.Version)
 }
+
+// SlotsBehind is how many slots the indexed state trails the wall clock at
+// now: 0 at or ahead of it. It is 0 if SlotDuration isn't set.
+func (x *Index) SlotsBehind(now time.Time) uint64 {
+	if x.SlotDuration <= 0 || now.Before(x.GenesisTime) {
+		return 0
+	}
+	wall := uint64(now.Sub(x.GenesisTime) / x.SlotDuration) //nolint:gosec // now is after genesis
+	if wall <= uint64(x.Slot) {
+		return 0
+	}
+	return wall - uint64(x.Slot)
+}
+
+// ValidatorCount is the number of validators in the indexed state.
+func (x *Index) ValidatorCount() int { return len(x.validators) }

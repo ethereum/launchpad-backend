@@ -68,9 +68,9 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | Deposit indexer and Postgres | Done: `internal/store` (goose migrations, cursor, rewind, indexer lock), `internal/depositindexer` (backfill, follow, reorgs, branch checks), network presets, and Postgres in `docker-compose.example.yaml`. Run against a Mainnet archive node (reth); a full backfill takes a few hours. |
 | Deposit signature verification | Done: `internal/deposit`, blst. Tested on real Mainnet deposits, valid and invalid. |
 | Deposit-backed handler (`validator/eth1/{address}`) | Done: `internal/api/deposits.go`, with the schema, chain and cursor freshness 503s. |
-| CI (GitHub Actions, golangci-lint) | Done: `.github/workflows/ci.yml` and `.golangci.yml`. Releases not started. |
-| Container image and ghcr releases | `Dockerfile` and `docker-compose.example.yaml` done and run against Mainnet. Release workflow and ghcr publishing not started. |
-| CORS, health checks, Prometheus metrics | Not started. |
+| CI (GitHub Actions, golangci-lint) | Done: `.github/workflows/ci.yml` and `.golangci.yml`. |
+| Container image and ghcr releases | Done: `Dockerfile`, `docker-compose.example.yaml` (run against Mainnet) and `.github/workflows/release.yml`. No release has been tagged yet. |
+| CORS, health checks, Prometheus metrics | Done (`internal/api/cors.go`, `internal/api/health.go`, `internal/api/metrics.go`, `internal/beacon/metrics.go`, `internal/depositindexer/metrics.go`). The deposit-gap metrics come with step 2a. |
 | Tested against a real beacon or execution node | Yes: the beacon handlers and the deposit indexer, on Mainnet, through Compose. |
 
 ## Architecture
@@ -131,6 +131,7 @@ Each decision has its reason. Raise a question before changing one.
 | Postgres credentials in config (`database-url`), a different database user per mode | `deposit-indexer` gets a read-write user and `api` a read-only one. Supply it through `LAUNCHPAD_DATABASE_URL` or `PG*` variables from a secret store, and never log it. |
 | Prometheus metrics on a separate `metrics-listen` port, covering HTTP usage per operation and the age of both indexes | Index age is what tells you the 503 rules are about to trip. Metrics are labelled by OpenAPI operation, never by path, because paths contain wallet addresses and pubkeys. A separate port keeps metrics off the public network. |
 | CI on GitHub Actions: golangci-lint, `go test -race` against a Postgres service, a generated-code drift check, `go mod tidy`, spec lint, image build | Every change is checked the same way, including that `api.gen.go` matches `openapi.yaml`. |
+| Rate limiting at Cloudflare, in front of the tunnel, not in the application | Every request already passes through Cloudflare, which can limit per client IP before traffic reaches us. Behind the tunnel the app sees only Cloudflare's addresses, so an in-process limiter would need to trust forwarded headers. The spec still documents `429` for Cloudflare's responses. |
 | Container images built and pushed to ghcr.io by GitHub Actions when a `v*` tag is pushed | Releases are reproducible and tied to tags, with no manual image pushes. One distroless image runs either mode. |
 | APR formula: `APR = (64 × 82181.25) / sqrt(total_ETH_staked × 1e9)` | The formula ethereum.org uses. 64 is `BASE_REWARD_FACTOR`, and 82181.25 is epochs per year (365.25 days ÷ 384 s). It gives about 2.85% at 34M ETH. |
 
@@ -738,15 +739,23 @@ beside the API:
   validation middleware rejects routes the spec doesn't define), or add a
   `Skipper` for them.
 - **The beacon node may be down at startup.** `api` keeps running and stays
-  not-ready until it can fetch a state, instead of exiting. Today it exits
-  if the beacon node is unreachable at startup; go-eth2-client's
-  `WithAllowDelayedStart` is the likely fix.
+  not-ready until it can fetch a state, instead of exiting: go-eth2-client's
+  `WithAllowDelayedStart`, and the indexer retries reading the spec every
+  5s. A spec without `SLOTS_PER_EPOCH` or a slot duration
+  (`SLOT_DURATION_MS`, else `SECONDS_PER_SLOT`) is still fatal.
+- **Built:** `internal/api/health.go`, mounted beside the API router. The
+  body is `{"ready": bool, "reason": "..."}`. An index is optimistic when
+  its head event said so, or the state response's metadata does. A later
+  head event for the same state root with a different flag (the payload
+  was verified) republishes a copy of the index with the new flag, without
+  fetching the state again, so `/readyz` doesn't wait for the next block.
 
 ## Metrics
 
 Decided: both modes expose Prometheus metrics (`prometheus/client_golang`)
 at `/metrics` on `metrics-listen`. That is a separate address from the API,
-so metrics are never public. The metrics must cover two things: **HTTP
+so metrics are never public. A standby `deposit-indexer` serves its
+process metrics while it waits for the lock. The metrics must cover two things: **HTTP
 endpoint usage**, and **index age** for both the beacon index and the
 deposit index.
 
@@ -769,9 +778,9 @@ users looked up which wallets. Requests that match no operation use
 | `launchpad_beacon_state_fetch_failures_total` | counter | | Failed state fetches or builds (the previous index stays in place). |
 | `launchpad_beacon_index_validators` | gauge | | Validators in the current index. |
 | `launchpad_deposit_index_age_seconds` | gauge, computed at scrape time | | Now minus the deposit cursor's block timestamp, as `api` sees it. This is the value its 503 rule uses. |
-| `launchpad_deposit_gap_valid` | gauge | | 1 when the deposit gap reaches the index's coverage hash, otherwise 0. |
-| `launchpad_deposit_gap_blocks` | gauge | | Execution blocks in the current deposit gap. |
-| `launchpad_execution_head_age_seconds` | gauge, computed at scrape time | | Now minus the gap head's timestamp. This is the value the deposits endpoint's 503 rule uses. |
+| `launchpad_deposit_gap_valid` (step 2a) | gauge | | 1 when the deposit gap reaches the index's coverage hash, otherwise 0. |
+| `launchpad_deposit_gap_blocks` (step 2a) | gauge | | Execution blocks in the current deposit gap. |
+| `launchpad_execution_head_age_seconds` (step 2a) | gauge, computed at scrape time | | Now minus the gap head's timestamp. This is the value the deposits endpoint's 503 rule uses. |
 
 ### deposit-indexer
 
@@ -813,19 +822,19 @@ with the work that needs them.
 | `config` | both | — | YAML file path. **Existing.** |
 | `log-level` | both | `info` | **Existing.** |
 | `network` | both | — (required unless `beacon-url` is set) | **Existing** for `deposit-indexer`. `mainnet` or `hoodi`. Selects the presets in [Source](#source). No default, so a deployment can't silently run against the wrong network. |
-| `metrics-listen` | both | `:9090` | Prometheus `/metrics` address (see [Metrics](#metrics)). Keep it off the public network. |
+| `metrics-listen` | both | `:9090` | **Existing.** Prometheus `/metrics` address (see [Metrics](#metrics)). Keep it off the public network. Empty disables it. |
 | `database-url` | both | — (required) | **Existing.** Postgres URL, e.g. `postgres://user:pass@host:5432/launchpad?sslmode=require`. Each mode uses its own database user: read-write for `deposit-indexer`, read-only for `api`. |
 | `database-max-conns` | both | `4` for `deposit-indexer`, `2` for `api` | **Existing.** Most connections in the mode's Postgres pool, so a small Postgres isn't overrun. Overrides `pool_max_conns` in `database-url`. The indexer needs at least 2: its lock holds one for the whole run, and migrating and committing need another. Budget across every process on the instance: production runs both networks' indexers and apis on one DigitalOcean `db-s-1vcpu-1gb` cluster, which allows only about 22 user connections, so the sum of `database-max-conns` over all processes, plus room for `psql`, must stay under that. Connect directly, never through a transaction-mode pooler such as DO's PgBouncer pools: the indexer's advisory locks are session-level. |
 | `listen` | api | `:8080` | **Existing.** |
 | `beacon-url` | both | `api`: `http://localhost:5052`; `deposit-indexer`: none | **Existing.** For `deposit-indexer`, optional: the network's chain ID, deposit contract and genesis fork version are read from it at startup and checked (see [Source](#source)). |
 | `state-timeout` | api | `2m` | **Existing.** |
 | `beacon-header` | both | none | **Existing.** Extra `"Name: value"` headers for beacon node requests, e.g. an API key. Repeatable; comma-separated in `LAUNCHPAD_BEACON_HEADER`. A credential: errors never quote it and it is never logged. |
-| `max-index-lag` | api | `4` | Slots the beacon index may trail the wall clock before `/readyz` returns 503. Set it from measurements near the production node. |
+| `max-index-lag` | api | `4` | **Existing.** Slots the beacon index may trail the wall clock before `/readyz` returns 503. Set it from measurements near the production node. |
 | `max-gap-age` | api | `36s` | How old the deposit gap's execution head may be before the deposits endpoint returns 503. Three slots, so one or two missed slots don't trip it. |
 | `max-gap-blocks` | api | `64` | Most execution blocks the deposit gap walk follows before it gives up and marks the gap invalid. |
 | `execution-poll` | api | `2s` | How often `api` polls the execution head to refresh the deposit gap. |
 | `max-deposit-lag` | api | `10m` | **Existing.** How old the deposit cursor's block may be before `eth1/{address}` returns 503. |
-| `cors-origins` | api | `*` | Allowed origins. The data is public, so `*` is the default. |
+| `cors-origins` | api | `*` | **Existing.** Allowed origins, comma-separated in `LAUNCHPAD_CORS_ORIGINS`. The data is public, so `*` is the default. Every response carries the header, errors included; preflights are answered without reaching the API. |
 | `execution-url` | both | — (required) | **Existing** for `deposit-indexer`. Execution node JSON-RPC URL (HTTP or WebSocket). For `api`, it feeds the deposit gap and should be the execution node paired with `beacon-url`. |
 | `confirmations` | deposit-indexer | `12` | **Existing.** Blocks to stay behind head. |
 | `execution-header` | deposit-indexer | none | **Existing.** Extra `"Name: value"` headers for the execution node, like `beacon-header`. A credential. |
@@ -877,7 +886,7 @@ verification), `internal/store/` (Postgres, migrations) and
 
 Decided: GitHub Actions for both, in
 [`ethereum/launchpad-backend`](https://github.com/ethereum/launchpad-backend).
-CI is built; releases are not.
+Both are built.
 
 ### CI (`.github/workflows/ci.yml`)
 
@@ -900,8 +909,8 @@ before merging. CI checks:
 
 ### Releases (`.github/workflows/release.yml`)
 
-Pushing a tag `vX.Y.Z` runs the CI checks, then builds and pushes the image
-to GitHub Container Registry:
+Pushing a tag `vX.Y.Z` runs the CI checks (`ci.yml` is also a reusable
+workflow), then builds and pushes the image to GitHub Container Registry:
 
 - **Image:** `ghcr.io/ethereum/launchpad-backend`.
 - **Tags** (via `docker/metadata-action`): `X.Y.Z`, `X.Y`, and `latest` for
@@ -909,8 +918,9 @@ to GitHub Container Registry:
 - **Steps:** `docker/setup-buildx-action`, then `docker/login-action` to
   `ghcr.io` with `GITHUB_TOKEN` (the workflow needs `packages: write`), then
   `docker/build-push-action` with provenance and an SBOM.
-- **Version stamping:** pass the tag in via `-ldflags "-X main.version=…"`,
-  and add a `launchpad-backend version` subcommand that prints it.
+- **Version stamping:** the tag is passed to the `Dockerfile` as the
+  `VERSION` build arg, which sets `-ldflags "-X main.version=…"`.
+  `launchpad-backend version` prints it (`dev` for an unstamped build).
 
 ### Container image (`Dockerfile`)
 
@@ -929,7 +939,8 @@ to GitHub Container Registry:
 Suggested order, one commit (or PR) each:
 
 0. **CI.** Done: `.github/workflows/ci.yml` and `.golangci.yml` (see
-   [CI and releases](#ci-and-releases)). Releases are still to do.
+   [CI and releases](#ci-and-releases)). Releases: done,
+   `.github/workflows/release.yml`.
 1. **Index contents.** Done, except the deposit-gap fields, which move to
    2a. Still to do: compare statuses with a beacon node's.
 2. **Beacon-backed handlers.** Done: `epoch/latest`, `ethstore/latest`
@@ -946,13 +957,13 @@ Suggested order, one commit (or PR) each:
 5. **Signature verification** (`valid_signature`). Done, with real Mainnet
    deposits as test vectors.
 6. **`validator/eth1/{address}`** with the cursor freshness 503. Done.
-7. **Operations.**
+7. **Operations.** Done:
    - CORS (the browser calls the API directly)
    - `/healthz` and `/readyz` (see [Health and readiness](#health-and-readiness)),
      and starting without a reachable beacon node
    - Prometheus metrics (see [Metrics](#metrics)) and `metrics-listen`
    - the release workflow and ghcr publishing (see [Releases](#releases-githubworkflowsreleaseyml))
-   - a decision on rate limiting (the spec allows `429`)
+   - rate limiting: decided, at Cloudflare (see [Decisions](#decisions))
 8. **End-to-end check on Hoodi.** Compare our responses with beaconcha.in's
    for a sample of addresses and pubkeys. Then point a Launchpad build at us
    with `REACT_APP_LAUNCHPAD_API_URL`.
@@ -977,7 +988,6 @@ Suggested order, one commit (or PR) each:
   frontend shows "check unavailable" for files over 100 keys.
 - **Unknown YAML keys** are ignored silently, because one file can serve
   both modes. Should typos be caught somehow?
-- **Rate limiting.** In-process, or at the reverse proxy?
 - **Beacon index staleness threshold.** How many slots behind the wall clock
   before `/readyz` returns 503? Suggested default: 4 (48 s), to be set from
   measurements near the production node. A missed proposal makes head lag by

@@ -20,8 +20,9 @@ const envPrefix = "LAUNCHPAD"
 
 // commonConfig holds settings shared by every subcommand.
 type commonConfig struct {
-	Config   string `mapstructure:"config"`
-	LogLevel string `mapstructure:"log-level"`
+	Config        string `mapstructure:"config"`
+	LogLevel      string `mapstructure:"log-level"`
+	MetricsListen string `mapstructure:"metrics-listen"`
 }
 
 // apiConfig holds the settings of the api subcommand.
@@ -39,6 +40,8 @@ type apiConfig struct {
 	DatabaseURL      string        `mapstructure:"database-url"`
 	DatabaseMaxConns int32         `mapstructure:"database-max-conns"`
 	MaxDepositLag    time.Duration `mapstructure:"max-deposit-lag"`
+	CORSOrigins      []string      `mapstructure:"cors-origins"`
+	MaxIndexLag      uint64        `mapstructure:"max-index-lag"`
 }
 
 // beaconHeaders parses BeaconHeaders into a header map.
@@ -56,6 +59,9 @@ func (c apiConfig) validate() error {
 	}
 	if c.MaxDepositLag <= 0 {
 		return errors.New("max-deposit-lag must be positive")
+	}
+	if len(c.CORSOrigins) == 0 {
+		return errors.New(`cors-origins must list at least one origin, or "*"`)
 	}
 	_, err := c.beaconHeaders()
 	return err
@@ -161,8 +167,14 @@ func newRootCmd(api apiRunner, depositIndexer depositIndexerRunner) *cobra.Comma
 	pf := root.PersistentFlags()
 	pf.String("config", "", "path to a YAML config file (env "+envPrefix+"_CONFIG)")
 	pf.String("log-level", "info", "log level: debug, info, warn or error")
+	pf.String("metrics-listen", ":9090", "address for Prometheus /metrics, kept off the public network; empty disables it")
 
-	root.AddCommand(newAPICmd(api), newDepositIndexerCmd(depositIndexer))
+	root.AddCommand(newAPICmd(api), newDepositIndexerCmd(depositIndexer), &cobra.Command{
+		Use:   "version",
+		Short: "Print the version",
+		Args:  cobra.NoArgs,
+		Run:   func(cmd *cobra.Command, _ []string) { cmd.Println(version) },
+	})
 	return root
 }
 
@@ -191,6 +203,8 @@ func newAPICmd(run apiRunner) *cobra.Command {
 	f.String("database-url", "", "Postgres URL for a read-only user (required); prefer LAUNCHPAD_DATABASE_URL, and PGPASSWORD for the password")
 	f.Int32("database-max-conns", 2, "most Postgres connections to open; overrides pool_max_conns in database-url")
 	f.Duration("max-deposit-lag", 10*time.Minute, "how old the deposit index may be before validator/eth1/{address} returns 503")
+	f.Uint64("max-index-lag", 4, "slots the beacon index may trail the wall clock before /readyz returns 503")
+	f.StringSlice("cors-origins", []string{"*"}, `origins browsers may call the API from; "*" for any (env: comma-separated)`)
 	return cmd
 }
 

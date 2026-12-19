@@ -2,6 +2,7 @@ package beacon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync/atomic"
@@ -25,12 +26,14 @@ type Indexer struct {
 	client       Client
 	fetchTimeout time.Duration
 	log          *slog.Logger
+	metrics      indexerMetrics
 
 	current atomic.Pointer[Index]
 
-	// slotsPerEpoch is SLOTS_PER_EPOCH, read from the beacon node by Run
-	// before it indexes anything. Only Run's goroutine uses it.
+	// slotsPerEpoch and slotDuration are read from the beacon node's spec
+	// by Run before it indexes anything. Only Run's goroutine uses them.
 	slotsPerEpoch uint64
+	slotDuration  time.Duration
 
 	// latestHead is the most recent head event not yet indexed.
 	latestHead atomic.Pointer[apiv1.HeadEvent]
@@ -46,6 +49,7 @@ func NewIndexer(client Client, fetchTimeout time.Duration, log *slog.Logger) *In
 		client:       client,
 		fetchTimeout: fetchTimeout,
 		log:          log,
+		metrics:      newIndexerMetrics(),
 		wake:         make(chan struct{}, 1),
 	}
 }
@@ -55,27 +59,36 @@ func (i *Indexer) Current() *Index {
 	return i.current.Load()
 }
 
+// setupRetry is how long Run waits before trying an unreachable beacon
+// node again.
+var setupRetry = 5 * time.Second
+
+// errBadSpec marks a spec that can't be used: retrying won't help.
+var errBadSpec = errors.New("unusable beacon spec")
+
 // Run reads the chain spec, indexes the current head state, then re-indexes
 // on every head event until ctx is cancelled. Heads that arrive while a state
 // is being fetched are coalesced: only the newest one is indexed next.
 //
-// Run returns an error if it can't read SLOTS_PER_EPOCH from the spec. A
-// failed state fetch or build is logged and the previous Index stays in place.
+// While the beacon node can't be reached, Run keeps retrying, so the API
+// starts without it and stays not ready. It returns an error if the spec
+// lacks a usable SLOTS_PER_EPOCH or slot duration. A failed state fetch or
+// build is logged and the previous Index stays in place.
 func (i *Indexer) Run(ctx context.Context) error {
-	spe, err := i.readSlotsPerEpoch(ctx)
-	if err != nil {
-		return err
-	}
-	i.slotsPerEpoch = spe
-
-	if err := i.client.Events(ctx, &api.EventsOpts{
-		Topics: []string{"head"},
-		HeadHandler: func(_ context.Context, ev *apiv1.HeadEvent) {
-			i.latestHead.Store(ev)
-			i.notify()
-		},
-	}); err != nil {
-		return fmt.Errorf("subscribe to head events: %w", err)
+	for {
+		err := i.setup(ctx)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, errBadSpec) {
+			return err
+		}
+		i.log.Warn("beacon node not available; retrying", "err", err, "in", setupRetry)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(setupRetry):
+		}
 	}
 
 	// Index the current head right away rather than waiting for the next slot.
@@ -91,21 +104,48 @@ func (i *Indexer) Run(ctx context.Context) error {
 	}
 }
 
-// readSlotsPerEpoch reads SLOTS_PER_EPOCH from the beacon node's
-// /eth/v1/config/spec.
-func (i *Indexer) readSlotsPerEpoch(ctx context.Context) (uint64, error) {
+// setup reads the spec and subscribes to head events.
+func (i *Indexer) setup(ctx context.Context) error {
+	if err := i.readSpec(ctx); err != nil {
+		return err
+	}
+	if err := i.client.Events(ctx, &api.EventsOpts{
+		Topics: []string{"head"},
+		HeadHandler: func(_ context.Context, ev *apiv1.HeadEvent) {
+			i.latestHead.Store(ev)
+			i.notify()
+		},
+	}); err != nil {
+		return fmt.Errorf("subscribe to head events: %w", err)
+	}
+	return nil
+}
+
+// readSpec reads SLOTS_PER_EPOCH and the slot duration from the beacon
+// node's /eth/v1/config/spec. The duration is SLOT_DURATION_MS, or
+// SECONDS_PER_SLOT from nodes that predate it.
+func (i *Indexer) readSpec(ctx context.Context) error {
 	specCtx, cancel := context.WithTimeout(ctx, i.fetchTimeout)
 	defer cancel()
 	resp, err := i.client.Spec(specCtx, &api.SpecOpts{})
 	if err != nil {
-		return 0, fmt.Errorf("read beacon spec: %w", err)
+		return fmt.Errorf("read beacon spec: %w", err)
 	}
 	spe, ok := resp.Data["SLOTS_PER_EPOCH"].(uint64)
 	if !ok || spe == 0 {
-		return 0, fmt.Errorf("beacon spec has no usable SLOTS_PER_EPOCH (got %v)", resp.Data["SLOTS_PER_EPOCH"])
+		return fmt.Errorf("%w: no usable SLOTS_PER_EPOCH (got %v)", errBadSpec, resp.Data["SLOTS_PER_EPOCH"])
 	}
-	i.log.Info("read beacon spec", "slots_per_epoch", spe)
-	return spe, nil
+	var slot time.Duration
+	if ms, ok := resp.Data["SLOT_DURATION_MS"].(uint64); ok && ms > 0 && ms < uint64(time.Hour/time.Millisecond) {
+		slot = time.Duration(ms) * time.Millisecond
+	} else if d, ok := resp.Data["SECONDS_PER_SLOT"].(time.Duration); ok && d > 0 {
+		slot = d
+	} else {
+		return fmt.Errorf("%w: no usable SLOT_DURATION_MS or SECONDS_PER_SLOT", errBadSpec)
+	}
+	i.slotsPerEpoch, i.slotDuration = spe, slot
+	i.log.Info("read beacon spec", "slots_per_epoch", spe, "slot_duration", slot)
+	return nil
 }
 
 func (i *Indexer) notify() {
@@ -119,10 +159,22 @@ func (i *Indexer) update(ctx context.Context) {
 	cur := i.current.Load()
 	stateID := "head"
 	var stateRoot phase0.Root
+	optimistic := false
 	if ev := i.latestHead.Swap(nil); ev != nil {
 		stateRoot = ev.State
+		optimistic = ev.ExecutionOptimistic
 		stateID = stateRoot.String()
 		if cur != nil && cur.StateRoot == stateRoot {
+			// Same state, but the beacon node may have finished (or
+			// undone) validating its execution payload. Publish a copy with
+			// the new flag: a published Index is never changed, and the
+			// copy shares its read-only contents.
+			if cur.Optimistic != optimistic {
+				next := *cur
+				next.Optimistic = optimistic
+				i.current.Store(&next)
+				i.log.Info("beacon state optimistic status changed", "slot", next.Slot, "optimistic", optimistic)
+			}
 			return
 		}
 	} else if cur != nil {
@@ -138,17 +190,26 @@ func (i *Indexer) update(ctx context.Context) {
 	resp, err := i.client.BeaconState(fetchCtx, &api.BeaconStateOpts{State: stateID})
 	if err != nil {
 		if ctx.Err() == nil {
+			i.metrics.failures.Inc()
 			i.log.Error("fetch beacon state", "state", stateID, "err", err)
 		}
 		return
 	}
 	fetched := time.Since(start)
+	i.metrics.seconds.WithLabelValues("fetch").Observe(fetched.Seconds())
 
 	idx, err := BuildIndex(resp.Data, stateRoot, i.slotsPerEpoch)
 	if err != nil {
+		i.metrics.failures.Inc()
 		i.log.Error("build beacon index", "state", stateID, "err", err)
 		return
 	}
+	i.metrics.seconds.WithLabelValues("build").Observe((time.Since(start) - fetched).Seconds())
+	// Set before publishing: a published Index is never changed.
+	idx.SlotDuration = i.slotDuration
+	// The head event says whether its state is optimistic. The state
+	// fetched by name at startup has no event; the response may carry it.
+	idx.Optimistic = optimistic || resp.Metadata["Eth-Execution-Optimistic"] == "true" || resp.Metadata["execution_optimistic"] == true
 	i.current.Store(idx)
 	i.log.Info("indexed beacon state",
 		"slot", idx.Slot,

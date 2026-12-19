@@ -248,11 +248,13 @@ var ErrCursorMoved = errors.New("deposit cursor is not the one this write starte
 // range was built on, nil if nothing was indexed yet: if the stored cursor
 // is anything else, CommitRange writes nothing and returns ErrCursorMoved.
 // Deposits must be in ascending (block, log index) order. A (sender,
-// pubkey) pair already stored keeps its earlier row.
-func (w *Writer) CommitRange(ctx context.Context, from *Cursor, deposits []Deposit, to Cursor) error {
+// pubkey) pair already stored keeps its earlier row. It returns how many
+// rows it inserted.
+func (w *Writer) CommitRange(ctx context.Context, from *Cursor, deposits []Deposit, to Cursor) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return pgx.BeginFunc(ctx, w.conn, func(tx pgx.Tx) error {
+	var inserted int64
+	err := pgx.BeginFunc(ctx, w.conn, func(tx pgx.Tx) error {
 		if err := moveCursor(ctx, tx, from, to); err != nil {
 			return err
 		}
@@ -261,7 +263,11 @@ func (w *Writer) CommitRange(ctx context.Context, from *Cursor, deposits []Depos
 			for _, d := range deposits {
 				batch.Queue(`INSERT INTO deposits (block_number, log_index, tx_hash, from_address, pubkey, valid_signature)
 					VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
-					int64(d.BlockNumber), int32(d.LogIndex), d.TxHash[:], d.From[:], d.Pubkey[:], d.ValidSignature) //nolint:gosec // block numbers and log indices fit
+					int64(d.BlockNumber), int32(d.LogIndex), d.TxHash[:], d.From[:], d.Pubkey[:], d.ValidSignature, //nolint:gosec // block numbers and log indices fit
+				).Exec(func(ct pgconn.CommandTag) error {
+					inserted += ct.RowsAffected()
+					return nil
+				})
 			}
 			if err := tx.SendBatch(ctx, batch).Close(); err != nil {
 				return fmt.Errorf("insert deposits: %w", err)
@@ -269,6 +275,10 @@ func (w *Writer) CommitRange(ctx context.Context, from *Cursor, deposits []Depos
 		}
 		return nil
 	})
+	if err != nil {
+		return 0, err
+	}
+	return int(inserted), nil
 }
 
 // Rewind deletes every deposit above to.BlockNumber and moves the cursor

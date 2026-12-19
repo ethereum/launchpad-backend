@@ -4,8 +4,8 @@ A self-hosted backend for the [Staking Launchpad](https://github.com/ethereum/st
 It serves the subset of the beaconcha.in v1 API the Launchpad uses, from a
 beacon node, an execution node and Postgres.
 
-> **Status:** early development. The beacon-backed endpoints and the deposit
-> indexer work; the deposits and `eth1` endpoints are stubs. See [DESIGN.md](DESIGN.md).
+> **Status:** early development. Every endpoint works except
+> `validator/{pubkeys}/deposits`, which is a stub. See [DESIGN.md](DESIGN.md).
 
 ## Usage
 
@@ -19,7 +19,9 @@ go build ./cmd/launchpad-backend
 
 Settings come from flags, `LAUNCHPAD_*` environment variables or a YAML file
 (`--config`); see [config.example.yaml](config.example.yaml). The API is
-described in [openapi.yaml](openapi.yaml).
+described in [openapi.yaml](openapi.yaml). The api serves `/healthz` and
+`/readyz`, and both modes serve Prometheus metrics on `:9090`
+(`--metrics-listen`).
 
 ### Docker
 
@@ -30,6 +32,9 @@ cp docker-compose.example.yaml docker-compose.yaml
 # there too and uncomment the *_HEADER lines in docker-compose.yaml.
 docker compose up --build
 ```
+
+Released images are at `ghcr.io/ethereum/launchpad-backend:X.Y.Z`. Pass `api`
+or `deposit-indexer` as the command.
 
 ## Contributing
 

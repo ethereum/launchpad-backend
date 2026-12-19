@@ -51,7 +51,8 @@ func TestDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.Listen != ":8080" || cfg.BeaconURL != "http://localhost:5052" || cfg.StateTimeout != 2*time.Minute || cfg.LogLevel != "info" ||
-		cfg.DatabaseURL != "postgres://api@db/launchpad" || cfg.DatabaseMaxConns != 2 || cfg.MaxDepositLag != 10*time.Minute {
+		cfg.DatabaseURL != "postgres://api@db/launchpad" || cfg.DatabaseMaxConns != 2 || cfg.MaxDepositLag != 10*time.Minute ||
+		fmt.Sprint(cfg.CORSOrigins) != "[*]" || cfg.MaxIndexLag != 4 {
 		t.Errorf("defaults: %+v", cfg)
 	}
 }
@@ -104,6 +105,7 @@ func TestConfigErrors(t *testing.T) {
 		{"no database", nil, map[string]string{"LAUNCHPAD_DATABASE_URL": ""}, "database-url is required"},
 		{"no connections", []string{"--database-max-conns", "0"}, nil, "database-max-conns must be at least 1"},
 		{"zero deposit lag", []string{"--max-deposit-lag", "0s"}, nil, "max-deposit-lag must be positive"},
+		{"no cors origins", []string{"--cors-origins", ""}, nil, "cors-origins must list"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -152,6 +154,14 @@ func TestBeaconHeaders(t *testing.T) {
 			t.Errorf("default headers %v, err %v", cfg.BeaconHeaders, err)
 		}
 	})
+}
+
+func TestCORSOriginsFromEnv(t *testing.T) {
+	t.Setenv("LAUNCHPAD_CORS_ORIGINS", "https://a.example,https://b.example")
+	cfg, err := loadAPIConfig(t)
+	if err != nil || fmt.Sprint(cfg.CORSOrigins) != "[https://a.example https://b.example]" {
+		t.Errorf("cors-origins %v, err %v", cfg.CORSOrigins, err)
+	}
 }
 
 func TestBadBeaconHeaderIsNotEchoed(t *testing.T) {
@@ -249,5 +259,18 @@ func TestDepositIndexerConfigErrors(t *testing.T) {
 				t.Errorf("error echoes a header value: %v", err)
 			}
 		})
+	}
+}
+
+func TestVersion(t *testing.T) {
+	var out strings.Builder
+	cmd := newRootCmd(nil, nil)
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"version"})
+	if err := cmd.ExecuteContext(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); got != version+"\n" {
+		t.Fatalf("version printed %q, want %q", got, version+"\n")
 	}
 }

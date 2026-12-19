@@ -9,6 +9,7 @@
 
 # Shared by all subcommands.
 log-level: info # debug, info, warn or error
+metrics-listen: ":9090" # Prometheus /metrics; keep it private. "" disables it
 
 # api
 listen: ":8080"
@@ -28,6 +29,8 @@ beacon-header: []
 # database-url: ""
 # database-max-conns: 2 # api default; deposit-indexer's is 4
 max-deposit-lag: 10m # oldest deposit index validator/eth1/{address} serves
+max-index-lag: 4 # slots the beacon index may trail the clock before /readyz is 503
+cors-origins: ["*"] # origins browsers may call the API from; "*" for any
 
 # deposit-indexer
 network: "" # mainnet or hoodi (required unless beacon-url is set)

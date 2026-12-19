@@ -55,35 +55,46 @@ func runDepositIndexer(ctx context.Context, log *slog.Logger, cfg depositIndexer
 	}
 	defer el.Close()
 
-	log.Info("waiting for the indexer lock")
-	w, err := st.LockIndexer(ctx, cfg.SessionTimeout)
-	if err != nil {
-		return err
-	}
-	defer w.Release()
-
-	log.Info("indexing deposits", "network", params.Name, "chain_id", params.ChainID,
-		"contract", fmt.Sprintf("%#x", params.DepositContract), "start_block", params.StartBlock,
-		"checked_against_beacon", chain != nil)
-	indexer := depositindexer.New(el, w, depositindexer.Config{
-		Network:       params,
-		Confirmations: cfg.Confirmations,
-		Rewind:        cfg.Rewind,
-		LogRange:      cfg.LogRange,
-		PollInterval:  cfg.PollInterval,
-	}, log.With("component", "deposits"))
-	// If the session holding the lock is lost, stop: another indexer may
-	// hold the lock now. A restart waits for it again.
+	// Metrics are served from here on, so a standby waiting for the lock
+	// reports its process metrics too.
+	reg := newRegistry()
 	g, gctx := errgroup.WithContext(ctx)
-	g.Go(func() error { return w.KeepAlive(gctx, cfg.SessionTimeout/4) })
+	g.Go(func() error { return serveMetrics(gctx, cfg.MetricsListen, reg, log) })
 	g.Go(func() error {
-		err := indexer.Run(gctx)
+		log.Info("waiting for the indexer lock")
+		w, err := st.LockIndexer(gctx, cfg.SessionTimeout)
 		if err != nil {
 			return err
 		}
-		// Run returns nil only once gctx is done: if KeepAlive failed, its
-		// error is the one g.Wait reports.
-		return gctx.Err()
+		defer w.Release()
+
+		log.Info("indexing deposits", "network", params.Name, "chain_id", params.ChainID,
+			"contract", fmt.Sprintf("%#x", params.DepositContract), "start_block", params.StartBlock,
+			"checked_against_beacon", chain != nil)
+		indexer := depositindexer.New(el, w, depositindexer.Config{
+			Network:       params,
+			Confirmations: cfg.Confirmations,
+			Rewind:        cfg.Rewind,
+			LogRange:      cfg.LogRange,
+			PollInterval:  cfg.PollInterval,
+		}, log.With("component", "deposits"))
+		if err := registerAll(reg, indexer.Collectors()); err != nil {
+			return err
+		}
+
+		// If the session holding the lock is lost, stop: another indexer
+		// may hold the lock now. A restart waits for it again.
+		ig, igctx := errgroup.WithContext(gctx)
+		ig.Go(func() error { return w.KeepAlive(igctx, cfg.SessionTimeout/4) })
+		ig.Go(func() error {
+			if err := indexer.Run(igctx); err != nil {
+				return err
+			}
+			// Run returns nil only once igctx is done: if KeepAlive
+			// failed, its error is the one ig.Wait reports.
+			return igctx.Err()
+		})
+		return ig.Wait()
 	})
 	err = g.Wait()
 	if ctx.Err() != nil {
@@ -101,7 +112,7 @@ func beaconChain(ctx context.Context, cfg depositIndexerConfig) (network.Chain, 
 	// Stop the client's background work once the reads are done.
 	ctx, cancel := context.WithTimeout(ctx, beaconTimeout)
 	defer cancel()
-	client, err := dialBeacon(ctx, cfg.BeaconURL, headers, beaconTimeout)
+	client, err := dialBeacon(ctx, cfg.BeaconURL, headers, beaconTimeout, false)
 	if err != nil {
 		return network.Chain{}, err
 	}
