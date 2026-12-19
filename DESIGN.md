@@ -59,7 +59,7 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | Area | State |
 |---|---|
 | OpenAPI spec (`openapi.yaml`) | Done. Lints clean with Redocly. |
-| HTTP server, routing, request validation | Done. The deposits and `eth1` handlers are stubs returning 501. |
+| HTTP server, routing, request validation | Done. The deposits handler is a stub returning 501. |
 | Configuration (flags, env, YAML) | Done. |
 | Beacon state follower (fetch on head, coalesce, RCU swap) | Done. Building the index from a state is a stub. |
 | Beacon index contents and status computation | Done for the four beacon-backed handlers. The deposit-gap fields (pending deposit and builder pubkeys, coverage hash, optimistic flag) are not built yet. |
@@ -67,7 +67,7 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | Deposit gap and the double-deposit check | Designed, not started. |
 | Deposit indexer and Postgres | Done: `internal/store` (goose migrations, cursor, rewind, indexer lock), `internal/depositindexer` (backfill, follow, reorgs, branch checks), network presets, and Postgres in `docker-compose.example.yaml`. Run against a Mainnet archive node (reth); a full backfill takes a few hours. |
 | Deposit signature verification | Done: `internal/deposit`, blst. Tested on real Mainnet deposits, valid and invalid. |
-| Deposit-backed handler (`validator/eth1/{address}`) | Not started. |
+| Deposit-backed handler (`validator/eth1/{address}`) | Done: `internal/api/deposits.go`, with the schema, chain and cursor freshness 503s. |
 | CI (GitHub Actions, golangci-lint) | Done: `.github/workflows/ci.yml` and `.golangci.yml`. Releases not started. |
 | Container image and ghcr releases | `Dockerfile` and `docker-compose.example.yaml` done and run against Mainnet. Release workflow and ghcr publishing not started. |
 | CORS, health checks, Prometheus metrics | Not started. |
@@ -571,9 +571,14 @@ The Top Up page calls this with the connected wallet's address and no
 1. **Readiness.** Return 503 if no beacon index has been built yet: step 3
    depends on it. The index middleware does this once the operation is in
    `indexOperations`. Then read
-   `deposit_cursor`, which may be cached briefly. If there's no row, the
+   `deposit_cursor`, which could be cached briefly (it isn't yet). If there's no row, the
    schema version is wrong, or `block_ts` is older than the maximum lag,
-   return 503.
+   return 503. Also return 503 until the beacon node has reported its chain
+   ID and deposit contract (`/eth/v1/config/deposit_contract`, retried
+   every 5s), and while the cursor's `chain_id` or `contract_address`
+   differs from them. Otherwise an api pointed at another network's
+   database would serve that network's deposits. The check runs on every
+   request, so it also catches a database swapped while the api runs.
 2. **One page of pubkeys, with signature validity**, in one index-only scan
    of `deposits_sender_order_idx`:
 
@@ -593,7 +598,9 @@ The Top Up page calls this with the connected wallet's address and no
 4. **Respond** `200` with the rows in query order. No rows means
    `data: []`: an address that made no deposits, or an offset past the end.
 
-Run `ANALYZE deposits` once the backfill finishes. The table is append-only
+The indexer runs `ANALYZE deposits` once each time it starts and catches
+up, so the planner's statistics cover a fresh backfill before autovacuum
+gets to it. The table is append-only
 apart from rewinds, so autovacuum keeps the visibility map current enough for
 index-only scans.
 
@@ -641,10 +648,11 @@ the database is behind.
   read-only user and checks that the schema version equals its newest
   embedded migration. While it doesn't (the indexer hasn't migrated yet, or
   the database is newer), `api` keeps serving and answers 503 on
-  `validator/eth1/{address}`. No other endpoint depends on Postgres. `api`
-  re-checks the version periodically (e.g. alongside the cursor freshness
-  check), so it starts serving that endpoint once the indexer has migrated,
-  without a restart.
+  `validator/eth1/{address}`. No other endpoint depends on Postgres, and
+  `api` starts while Postgres is unreachable. It checks the version on every
+  request to that endpoint, alongside the cursor, so it starts serving once
+  the indexer has migrated, without a restart. Each request's queries time
+  out after 5s, so an unreachable database answers 503 promptly.
 
 ### Signature validity (`valid_signature`)
 
@@ -683,7 +691,8 @@ error response, which is safe in both cases.
 - **`validator/eth1/{address}` must not silently drop recent deposits.** It
   returns **503** when the deposit cursor's block timestamp is older than a
   configurable maximum lag (e.g. 10 minutes). That includes the whole
-  initial backfill.
+  initial backfill. It also returns **503** while the index is for a
+  different chain or deposit contract than the beacon node's.
 
 ## Endpoint implementation notes
 
@@ -702,9 +711,8 @@ error response, which is safe in both cases.
 middleware (`internal/api/index.go`) handles this for every operation listed
 in `indexOperations`. It loads the index once per request and puts it in the
 request context, where the handler reads it with `indexFrom(ctx)`, or it
-answers 503 without calling the handler. Today it lists the four
-beacon-backed operations; `validator/eth1/{address}` joins when it is
-built. The deposits endpoint loads the gap snapshot instead and uses the index inside it,
+answers 503 without calling the handler. It lists the four
+beacon-backed operations and `validator/eth1/{address}`. The deposits endpoint loads the gap snapshot instead and uses the index inside it,
 and returns 503 under the gap rules (see [Safety: freshness](#safety-freshness)).
 Applying an index staleness rule (`max-index-lag`) to the other
 beacon-backed endpoints is reasonable but not required.
@@ -806,8 +814,8 @@ with the work that needs them.
 | `log-level` | both | `info` | **Existing.** |
 | `network` | both | — (required unless `beacon-url` is set) | **Existing** for `deposit-indexer`. `mainnet` or `hoodi`. Selects the presets in [Source](#source). No default, so a deployment can't silently run against the wrong network. |
 | `metrics-listen` | both | `:9090` | Prometheus `/metrics` address (see [Metrics](#metrics)). Keep it off the public network. |
-| `database-url` | both | — (required) | **Existing** for `deposit-indexer`. Postgres URL, e.g. `postgres://user:pass@host:5432/launchpad?sslmode=require`. Each mode uses its own database user: read-write for `deposit-indexer`, read-only for `api`. |
-| `database-max-conns` | both | `4` for `deposit-indexer`; `api`'s set in step 6 | **Existing** for `deposit-indexer`. Most connections in the mode's Postgres pool, so a small Postgres isn't overrun. Overrides `pool_max_conns` in `database-url`. The indexer needs at least 2: its lock holds one for the whole run, and migrating and committing need another. Budget across every process on the instance: production runs both networks' indexers and apis on one DigitalOcean `db-s-1vcpu-1gb` cluster, which allows only about 22 user connections, so the sum of `database-max-conns` over all processes, plus room for `psql`, must stay under that. Connect directly, never through a transaction-mode pooler such as DO's PgBouncer pools: the indexer's advisory locks are session-level. |
+| `database-url` | both | — (required) | **Existing.** Postgres URL, e.g. `postgres://user:pass@host:5432/launchpad?sslmode=require`. Each mode uses its own database user: read-write for `deposit-indexer`, read-only for `api`. |
+| `database-max-conns` | both | `4` for `deposit-indexer`, `2` for `api` | **Existing.** Most connections in the mode's Postgres pool, so a small Postgres isn't overrun. Overrides `pool_max_conns` in `database-url`. The indexer needs at least 2: its lock holds one for the whole run, and migrating and committing need another. Budget across every process on the instance: production runs both networks' indexers and apis on one DigitalOcean `db-s-1vcpu-1gb` cluster, which allows only about 22 user connections, so the sum of `database-max-conns` over all processes, plus room for `psql`, must stay under that. Connect directly, never through a transaction-mode pooler such as DO's PgBouncer pools: the indexer's advisory locks are session-level. |
 | `listen` | api | `:8080` | **Existing.** |
 | `beacon-url` | both | `api`: `http://localhost:5052`; `deposit-indexer`: none | **Existing.** For `deposit-indexer`, optional: the network's chain ID, deposit contract and genesis fork version are read from it at startup and checked (see [Source](#source)). |
 | `state-timeout` | api | `2m` | **Existing.** |
@@ -816,7 +824,7 @@ with the work that needs them.
 | `max-gap-age` | api | `36s` | How old the deposit gap's execution head may be before the deposits endpoint returns 503. Three slots, so one or two missed slots don't trip it. |
 | `max-gap-blocks` | api | `64` | Most execution blocks the deposit gap walk follows before it gives up and marks the gap invalid. |
 | `execution-poll` | api | `2s` | How often `api` polls the execution head to refresh the deposit gap. |
-| `max-deposit-lag` | api | `10m` | How old the deposit cursor's block may be before `eth1/{address}` returns 503. |
+| `max-deposit-lag` | api | `10m` | **Existing.** How old the deposit cursor's block may be before `eth1/{address}` returns 503. |
 | `cors-origins` | api | `*` | Allowed origins. The data is public, so `*` is the default. |
 | `execution-url` | both | — (required) | **Existing** for `deposit-indexer`. Execution node JSON-RPC URL (HTTP or WebSocket). For `api`, it feeds the deposit gap and should be the execution node paired with `beacon-url`. |
 | `confirmations` | deposit-indexer | `12` | **Existing.** Blocks to stay behind head. |
@@ -937,7 +945,7 @@ Suggested order, one commit (or PR) each:
    Mainnet. Still to do: a run on Hoodi, which runs Gloas.
 5. **Signature verification** (`valid_signature`). Done, with real Mainnet
    deposits as test vectors.
-6. **`validator/eth1/{address}`** with the cursor freshness 503.
+6. **`validator/eth1/{address}`** with the cursor freshness 503. Done.
 7. **Operations.**
    - CORS (the browser calls the API directly)
    - `/healthz` and `/readyz` (see [Health and readiness](#health-and-readiness)),

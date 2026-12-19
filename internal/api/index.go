@@ -24,6 +24,7 @@ var indexOperations = map[string]bool{
 	"GetLatestEpoch":                       true,
 	"GetLatestEthstore":                    true,
 	"GetValidators":                        true,
+	"GetValidatorsByDepositor":             true,
 	"GetValidatorsByWithdrawalCredentials": true,
 }
 

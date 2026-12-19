@@ -31,6 +31,8 @@ type Store interface {
 	// from, else return store.ErrCursorMoved.
 	CommitRange(ctx context.Context, from *store.Cursor, deposits []store.Deposit, to store.Cursor) error
 	Rewind(ctx context.Context, from, to store.Cursor) error
+	// Analyze refreshes the query planner's statistics for the deposits.
+	Analyze(ctx context.Context) error
 }
 
 // Config configures an Indexer.
@@ -56,6 +58,7 @@ type Indexer struct {
 
 	lastProgress time.Time
 	caughtUp     bool
+	analyzed     bool // statistics refreshed since this process caught up
 }
 
 // errBranchChanged means a range's calls did not all see one branch. The
@@ -160,6 +163,15 @@ func (x *Indexer) step(ctx context.Context) (bool, error) {
 		if !x.caughtUp && cur != nil {
 			x.caughtUp = true
 			x.log.Info("caught up", "block", cur.BlockNumber, "head", head)
+		}
+		if !x.analyzed && cur != nil {
+			// After a backfill, before autovacuum gets to it, the planner's
+			// statistics can predate most of the table. Once per process
+			// is enough: following the head adds few rows.
+			if err := x.st.Analyze(ctx); err != nil {
+				x.log.Warn("refreshing deposit statistics failed; autovacuum will", "err", err)
+			}
+			x.analyzed = true
 		}
 		return false, nil
 	}

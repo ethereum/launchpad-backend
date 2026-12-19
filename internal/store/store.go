@@ -45,6 +45,21 @@ type Store struct {
 // the URL. maxConns caps the pool; 0 keeps the URL's pool_max_conns, or
 // pgx's default.
 func Open(ctx context.Context, url string, maxConns int32) (*Store, error) {
+	s, err := New(url, maxConns)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.pool.Ping(ctx); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("connect to database %s: %w", s.name(), err)
+	}
+	return s, nil
+}
+
+// New is Open without connecting: connections are made as queries need
+// them. api uses it so that it starts, and serves everything else, while
+// Postgres is unreachable.
+func New(url string, maxConns int32) (*Store, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		// pgx's parse errors can quote the URL, password included.
@@ -54,15 +69,17 @@ func Open(ctx context.Context, url string, maxConns int32) (*Store, error) {
 		cfg.MaxConns = maxConns
 		cfg.MinConns = min(cfg.MinConns, maxConns)
 	}
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
 	if err != nil {
-		return nil, fmt.Errorf("connect to database %s/%s: %w", cfg.ConnConfig.Host, cfg.ConnConfig.Database, err)
-	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("connect to database %s/%s: %w", cfg.ConnConfig.Host, cfg.ConnConfig.Database, err)
+		return nil, fmt.Errorf("open database pool for %s/%s: %w", cfg.ConnConfig.Host, cfg.ConnConfig.Database, err)
 	}
 	return &Store{pool: pool}, nil
+}
+
+// name is the database's host and name, for errors.
+func (s *Store) name() string {
+	c := s.pool.Config().ConnConfig
+	return c.Host + "/" + c.Database
 }
 
 // Close closes the pool.
@@ -123,6 +140,37 @@ func (s *Store) Migrate(ctx context.Context, log *slog.Logger) error {
 		log.Info("applied migration", "version", r.Source.Version, "duration", r.Duration)
 	}
 	log.Info("database schema up to date", "version", latest)
+	return nil
+}
+
+// ErrSchemaMismatch is returned by CheckSchema when the database's schema
+// version isn't this binary's newest migration.
+var ErrSchemaMismatch = errors.New("database schema version does not match this binary")
+
+// CheckSchema returns nil if the database is at this binary's newest
+// migration, ErrSchemaMismatch (wrapped) if it is behind or ahead, or the
+// database error. It only reads, so api's read-only user can run it.
+func (s *Store) CheckSchema(ctx context.Context) error {
+	latest, err := LatestVersion()
+	if err != nil {
+		return err
+	}
+	var current *int64
+	err = s.pool.QueryRow(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied`).Scan(&current)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "42P01" { // undefined_table: never migrated
+		return fmt.Errorf("%w: not migrated yet, want version %d", ErrSchemaMismatch, latest)
+	}
+	if err != nil {
+		return fmt.Errorf("read schema version: %w", err)
+	}
+	if current == nil || *current != latest {
+		v := "none"
+		if current != nil {
+			v = strconv.FormatInt(*current, 10)
+		}
+		return fmt.Errorf("%w: database is at %s, want %d", ErrSchemaMismatch, v, latest)
+	}
 	return nil
 }
 
@@ -270,6 +318,54 @@ func moveCursor(ctx context.Context, tx pgx.Tx, from *Cursor, to Cursor) error {
 	}
 	if tag.RowsAffected() != 1 {
 		return ErrCursorMoved
+	}
+	return nil
+}
+
+// SenderDeposit is a pubkey a sender deposited for, and whether the
+// sender's first deposit of it had a valid signature.
+type SenderDeposit struct {
+	Pubkey         [48]byte
+	ValidSignature bool
+}
+
+// DepositsBySender returns one page of the pubkeys from deposited for, in
+// first-deposit order. It is one index-only scan of
+// deposits_sender_order_idx.
+func (s *Store) DepositsBySender(ctx context.Context, from [20]byte, limit, offset int) ([]SenderDeposit, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT pubkey, valid_signature
+		FROM deposits
+		WHERE from_address = $1
+		ORDER BY block_number, log_index
+		LIMIT $2 OFFSET $3`, from[:], limit, offset)
+	if err != nil {
+		return nil, fmt.Errorf("read deposits by sender: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (SenderDeposit, error) {
+		var (
+			d  SenderDeposit
+			pk []byte
+		)
+		if err := row.Scan(&pk, &d.ValidSignature); err != nil {
+			return d, err
+		}
+		copy(d.Pubkey[:], pk) // CHECKed to be 48 bytes
+		return d, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read deposits by sender: %w", err)
+	}
+	return out, nil
+}
+
+// Analyze refreshes the query planner's statistics for the deposits table.
+// It needs the table's owner, the indexer's user.
+func (w *Writer) Analyze(ctx context.Context) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, err := w.conn.Exec(ctx, `ANALYZE deposits`); err != nil {
+		return fmt.Errorf("analyze deposits: %w", err)
 	}
 	return nil
 }

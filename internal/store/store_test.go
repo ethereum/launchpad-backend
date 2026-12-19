@@ -410,6 +410,9 @@ func TestTwoConnectionsAreEnoughForTheIndexer(t *testing.T) {
 	if err := w.CommitRange(ctx, nil, []Deposit{dep(1, 0, 1, 1, true)}, cursorAt(1)); err != nil {
 		t.Fatal(err)
 	}
+	if err := w.Analyze(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.Cursor(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -424,5 +427,80 @@ func TestOpenKeepsURLPoolSizeByDefault(t *testing.T) {
 	s := open(t, dsn+sep+"pool_max_conns=3")
 	if got := s.pool.Config().MaxConns; got != 3 {
 		t.Errorf("MaxConns %d, want the URL's 3", got)
+	}
+}
+
+func TestCheckSchema(t *testing.T) {
+	s, _ := testStore(t)
+	ctx := context.Background()
+	if err := s.CheckSchema(ctx); !errors.Is(err, ErrSchemaMismatch) {
+		t.Errorf("before migrating: %v, want ErrSchemaMismatch", err)
+	}
+	if err := s.Migrate(ctx, discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CheckSchema(ctx); err != nil {
+		t.Errorf("after migrating: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `INSERT INTO goose_db_version (version_id, is_applied) VALUES (99, true)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CheckSchema(ctx); !errors.Is(err, ErrSchemaMismatch) {
+		t.Errorf("newer database: %v, want ErrSchemaMismatch", err)
+	}
+}
+
+func TestDepositsBySender(t *testing.T) {
+	s := migrated(t)
+	w := writer(t, s)
+	ctx := context.Background()
+	// Sender aa: pubkeys 3, 1, 2 in chain order; sender bb: pubkey 9.
+	if err := w.CommitRange(ctx, nil, []Deposit{
+		dep(10, 4, 0xaa, 3, true), dep(10, 7, 0xbb, 9, true), dep(11, 0, 0xaa, 1, false), dep(12, 2, 0xaa, 2, true),
+	}, cursorAt(12)); err != nil {
+		t.Fatal(err)
+	}
+	pubkeys := func(ds []SenderDeposit) []int {
+		var out []int
+		for _, d := range ds {
+			out = append(out, int(d.Pubkey[0]))
+		}
+		return out
+	}
+	var aa [20]byte
+	aa[0] = 0xaa
+	all, err := s.DepositsBySender(ctx, aa, 100, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pubkeys(all); fmt.Sprint(got) != "[3 1 2]" || all[1].ValidSignature {
+		t.Errorf("all: pubkeys %v, deposits %+v", got, all)
+	}
+	page, err := s.DepositsBySender(ctx, aa, 1, 1)
+	if err != nil || fmt.Sprint(pubkeys(page)) != "[1]" {
+		t.Errorf("page: %v, %v", pubkeys(page), err)
+	}
+	past, err := s.DepositsBySender(ctx, aa, 100, 3)
+	if err != nil || len(past) != 0 {
+		t.Errorf("offset past the end: %v, %v", past, err)
+	}
+	var none [20]byte
+	none[0] = 0xcc
+	if ds, err := s.DepositsBySender(ctx, none, 100, 0); err != nil || len(ds) != 0 {
+		t.Errorf("unknown sender: %v, %v", ds, err)
+	}
+}
+
+// New doesn't connect: api starts while Postgres is down, and its queries
+// fail until it is up.
+func TestNewDoesNotConnect(t *testing.T) {
+	s, err := New("postgres://u:hunter2@127.0.0.1:1/db?connect_timeout=1&sslmode=disable", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	err = s.CheckSchema(context.Background())
+	if err == nil || errors.Is(err, ErrSchemaMismatch) || strings.Contains(err.Error(), "hunter2") {
+		t.Errorf("CheckSchema with no database: %v", err)
 	}
 }

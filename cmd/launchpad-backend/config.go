@@ -34,11 +34,31 @@ type apiConfig struct {
 	// BeaconHeaders are extra "Name: value" headers sent to the beacon
 	// node, e.g. an API key. Treat the values as credentials: never log them.
 	BeaconHeaders []string `mapstructure:"beacon-header"`
+	// DatabaseURL is a read-only Postgres user's URL. Like the indexer's,
+	// it holds the password unless PGPASSWORD supplies it. Never log it.
+	DatabaseURL      string        `mapstructure:"database-url"`
+	DatabaseMaxConns int32         `mapstructure:"database-max-conns"`
+	MaxDepositLag    time.Duration `mapstructure:"max-deposit-lag"`
 }
 
 // beaconHeaders parses BeaconHeaders into a header map.
 func (c apiConfig) beaconHeaders() (map[string]string, error) {
 	return parseHeaders("beacon-header", c.BeaconHeaders)
+}
+
+// validate checks the settings that have no usable default.
+func (c apiConfig) validate() error {
+	if c.DatabaseURL == "" {
+		return errors.New("database-url is required")
+	}
+	if c.DatabaseMaxConns < 1 {
+		return errors.New("database-max-conns must be at least 1")
+	}
+	if c.MaxDepositLag <= 0 {
+		return errors.New("max-deposit-lag must be positive")
+	}
+	_, err := c.beaconHeaders()
+	return err
 }
 
 // parseHeaders parses the "Name: value" pairs of setting. Errors name the
@@ -157,7 +177,7 @@ func newAPICmd(run apiRunner) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if _, err := cfg.beaconHeaders(); err != nil {
+			if err := cfg.validate(); err != nil {
 				return err
 			}
 			return run(cmd.Context(), log, cfg)
@@ -168,6 +188,9 @@ func newAPICmd(run apiRunner) *cobra.Command {
 	f.String("beacon-url", "http://localhost:5052", "beacon node REST API URL")
 	f.Duration("state-timeout", 2*time.Minute, "timeout for fetching one beacon state")
 	f.StringArray("beacon-header", nil, `extra header for beacon node requests, "Name: value"; repeatable (env: comma-separated)`)
+	f.String("database-url", "", "Postgres URL for a read-only user (required); prefer LAUNCHPAD_DATABASE_URL, and PGPASSWORD for the password")
+	f.Int32("database-max-conns", 2, "most Postgres connections to open; overrides pool_max_conns in database-url")
+	f.Duration("max-deposit-lag", 10*time.Minute, "how old the deposit index may be before validator/eth1/{address} returns 503")
 	return cmd
 }
 

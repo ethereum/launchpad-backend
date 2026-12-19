@@ -15,6 +15,10 @@ import (
 // it would have started with.
 func loadAPIConfig(t *testing.T, args ...string) (apiConfig, error) {
 	t.Helper()
+	// database-url is required: supply one unless the test set its own.
+	if _, ok := os.LookupEnv("LAUNCHPAD_DATABASE_URL"); !ok {
+		t.Setenv("LAUNCHPAD_DATABASE_URL", "postgres://api@db/launchpad")
+	}
 	var got apiConfig
 	cmd := newRootCmd(
 		func(_ context.Context, _ *slog.Logger, cfg apiConfig) error { got = cfg; return nil },
@@ -46,7 +50,8 @@ func TestDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Listen != ":8080" || cfg.BeaconURL != "http://localhost:5052" || cfg.StateTimeout != 2*time.Minute || cfg.LogLevel != "info" {
+	if cfg.Listen != ":8080" || cfg.BeaconURL != "http://localhost:5052" || cfg.StateTimeout != 2*time.Minute || cfg.LogLevel != "info" ||
+		cfg.DatabaseURL != "postgres://api@db/launchpad" || cfg.DatabaseMaxConns != 2 || cfg.MaxDepositLag != 10*time.Minute {
 		t.Errorf("defaults: %+v", cfg)
 	}
 }
@@ -96,6 +101,9 @@ func TestConfigErrors(t *testing.T) {
 		{"bad duration in file", []string{"--config", writeConfig(t, "state-timeout: soon\n")}, nil, "parse config"},
 		{"bad log level in env", nil, map[string]string{"LAUNCHPAD_LOG_LEVEL": "loud"}, "log-level"},
 		{"unknown flag", []string{"--nope"}, nil, "unknown flag"},
+		{"no database", nil, map[string]string{"LAUNCHPAD_DATABASE_URL": ""}, "database-url is required"},
+		{"no connections", []string{"--database-max-conns", "0"}, nil, "database-max-conns must be at least 1"},
+		{"zero deposit lag", []string{"--max-deposit-lag", "0s"}, nil, "max-deposit-lag must be positive"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

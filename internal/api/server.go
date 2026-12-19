@@ -32,14 +32,19 @@ var ErrNotImplemented = errors.New("not implemented")
 // Handlers of the operations in indexOperations read the beacon index with
 // indexFrom. The index middleware has already answered 503 if there is none.
 type Server struct {
-	now func() time.Time
+	deposits      Deposits
+	chain         ChainSource
+	maxDepositLag time.Duration
+	now           func() time.Time
 }
 
 var _ StrictServerInterface = (*Server)(nil)
 
-// NewServer returns a Server.
-func NewServer() *Server {
-	return &Server{now: time.Now}
+// NewServer returns a Server that reads the deposit index from deposits and
+// serves it while it is for chain's network and its cursor is within
+// maxDepositLag of now.
+func NewServer(deposits Deposits, chain ChainSource, maxDepositLag time.Duration) *Server {
+	return &Server{deposits: deposits, chain: chain, maxDepositLag: maxDepositLag, now: time.Now}
 }
 
 // NewHandler returns the HTTP handler for the API.
@@ -91,6 +96,15 @@ func NewHandler(s StrictServerInterface, index IndexSource, log *slog.Logger) (h
 			}
 			if errors.Is(err, errIndexNotReady) {
 				writeError(w, http.StatusServiceUnavailable, err.Error())
+				return
+			}
+			var unavailable *unavailableError
+			if errors.As(err, &unavailable) {
+				if unavailable.err != nil {
+					// No path: it can hold a wallet address.
+					log.Warn(unavailable.msg, "err", unavailable.err)
+				}
+				writeError(w, http.StatusServiceUnavailable, unavailable.msg)
 				return
 			}
 			log.Error("handler error", "path", r.URL.Path, "err", err)
@@ -237,11 +251,6 @@ func (s *Server) GetValidatorDeposits(context.Context, GetValidatorDepositsReque
 	return nil, ErrNotImplemented
 }
 
-// GetValidatorsByDepositor is a stub.
-func (s *Server) GetValidatorsByDepositor(context.Context, GetValidatorsByDepositorRequestObject) (GetValidatorsByDepositorResponseObject, error) {
-	return nil, ErrNotImplemented
-}
-
 // GetValidatorsByWithdrawalCredentials returns one page of the validators
 // withdrawing to an address (0x01 and 0x02 credentials), or with exactly the
 // given 32-byte credentials, in ascending index order.
@@ -250,13 +259,7 @@ func (s *Server) GetValidatorsByWithdrawalCredentials(ctx context.Context, req G
 	if err != nil {
 		return nil, err
 	}
-	limit, offset := 100, 0
-	if req.Params.Limit != nil {
-		limit = *req.Params.Limit
-	}
-	if req.Params.Offset != nil {
-		offset = *req.Params.Offset
-	}
+	limit, offset := page(req.Params.Limit, req.Params.Offset)
 
 	var matches []phase0.ValidatorIndex
 	var addr beacon.Address
@@ -286,6 +289,19 @@ func (s *Server) GetValidatorsByWithdrawalCredentials(ctx context.Context, req G
 		Status: GetValidatorsByWithdrawalCredentials200JSONResponseBodyStatusOK,
 		Data:   data,
 	}, nil
+}
+
+// page returns the limit and offset query parameters, or their spec
+// defaults (100 and 0). The spec bounds them.
+func page(limit *Limit, offset *Offset) (int, int) {
+	l, o := 100, 0
+	if limit != nil {
+		l = *limit
+	}
+	if offset != nil {
+		o = *offset
+	}
+	return l, o
 }
 
 // decodeHex decodes s, with or without a 0x prefix, into dst. It reports
