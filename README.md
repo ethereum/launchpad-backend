@@ -39,7 +39,9 @@ Releases will be published as `ghcr.io/ethereum/launchpad-backend:X.Y.Z`
 
 ## Contributing
 
-Read [DESIGN.md](DESIGN.md) and [CLAUDE.md](CLAUDE.md) first.
+Read [DESIGN.md](DESIGN.md) and [AGENTS.md](AGENTS.md) first. AGENTS.md holds
+the commands and project rules for people and coding agents alike;
+`CLAUDE.md` only imports it.
 
 ## License
 
