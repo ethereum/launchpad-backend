@@ -1,4 +1,6 @@
-package depositindexer
+// Package execution is a JSON-RPC client for the parts of an execution
+// node's API that the deposit indexer and the deposit gap use.
+package execution
 
 import (
 	"context"
@@ -13,7 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
-// Header is the part of an execution block header the indexer uses. Hashes
+// Header is the part of an execution block header this service uses. Hashes
 // are taken from the node, never recomputed.
 type Header struct {
 	Number     uint64
@@ -32,24 +34,13 @@ type Log struct {
 	Removed     bool
 }
 
-// Execution is the subset of an execution node's JSON-RPC API the indexer
-// uses.
-type Execution interface {
-	ChainID(ctx context.Context) (uint64, error)
-	BlockNumber(ctx context.Context) (uint64, error)
-	// Headers returns the canonical headers at the given heights, in order.
-	Headers(ctx context.Context, numbers []uint64) ([]Header, error)
-	// Logs returns the logs with the given topic 0 emitted by contract in
-	// blocks from through to, inclusive.
-	Logs(ctx context.Context, contract [20]byte, topic [32]byte, from, to uint64) ([]Log, error)
-	// Senders returns the sender of each transaction, in order.
-	Senders(ctx context.Context, txs [][32]byte) ([][20]byte, error)
-}
+// ErrNotFound means the node doesn't have the requested block.
+var ErrNotFound = errors.New("not found")
 
 // batchSize caps the calls in one JSON-RPC batch.
 const batchSize = 200
 
-// RPC is an Execution backed by a JSON-RPC endpoint.
+// RPC is a client for an execution node's JSON-RPC endpoint.
 type RPC struct {
 	c       *rpc.Client
 	timeout time.Duration
@@ -98,7 +89,7 @@ func (r *RPC) batchCallContext(ctx context.Context, batch []rpc.BatchElem) error
 // Close closes the connection.
 func (r *RPC) Close() { r.c.Close() }
 
-// ChainID implements Execution.
+// ChainID returns the chain ID.
 func (r *RPC) ChainID(ctx context.Context) (uint64, error) {
 	var s string
 	if err := r.callContext(ctx, &s, "eth_chainId"); err != nil {
@@ -107,7 +98,7 @@ func (r *RPC) ChainID(ctx context.Context) (uint64, error) {
 	return parseQuantity(s)
 }
 
-// BlockNumber implements Execution.
+// BlockNumber returns the latest block number.
 func (r *RPC) BlockNumber(ctx context.Context) (uint64, error) {
 	var s string
 	if err := r.callContext(ctx, &s, "eth_blockNumber"); err != nil {
@@ -141,7 +132,8 @@ func (h *rawHeader) parse() (Header, error) {
 	return out, nil
 }
 
-// Headers implements Execution, batching eth_getBlockByNumber calls.
+// Headers returns the canonical headers at the given heights, in order,
+// batching eth_getBlockByNumber calls.
 func (r *RPC) Headers(ctx context.Context, numbers []uint64) ([]Header, error) {
 	out := make([]Header, 0, len(numbers))
 	for start := 0; start < len(numbers); start += batchSize {
@@ -183,7 +175,8 @@ type rawLog struct {
 	Removed     bool   `json:"removed"`
 }
 
-// Logs implements Execution.
+// Logs returns the logs with the given topic 0 emitted by contract in
+// blocks from through to, inclusive.
 func (r *RPC) Logs(ctx context.Context, contract [20]byte, topic [32]byte, from, to uint64) ([]Log, error) {
 	filter := map[string]any{
 		"fromBlock": quantity(from),
@@ -195,6 +188,26 @@ func (r *RPC) Logs(ctx context.Context, contract [20]byte, topic [32]byte, from,
 	if err := r.callContext(ctx, &raws, "eth_getLogs", filter); err != nil {
 		return nil, fmt.Errorf("eth_getLogs %d-%d: %w", from, to, err)
 	}
+	return parseLogs(raws)
+}
+
+// LogsByBlockHash returns the logs with the given topic 0 emitted by
+// contract in the block with the given hash. Filtering by hash, unlike by
+// number, can't return another branch's block.
+func (r *RPC) LogsByBlockHash(ctx context.Context, contract [20]byte, topic [32]byte, hash [32]byte) ([]Log, error) {
+	filter := map[string]any{
+		"blockHash": "0x" + hex.EncodeToString(hash[:]),
+		"address":   "0x" + hex.EncodeToString(contract[:]),
+		"topics":    []string{"0x" + hex.EncodeToString(topic[:])},
+	}
+	var raws []rawLog
+	if err := r.c.CallContext(ctx, &raws, "eth_getLogs", filter); err != nil {
+		return nil, fmt.Errorf("eth_getLogs %#x: %w", hash, err)
+	}
+	return parseLogs(raws)
+}
+
+func parseLogs(raws []rawLog) ([]Log, error) {
 	out := make([]Log, len(raws))
 	for i, l := range raws {
 		var err error
@@ -220,7 +233,45 @@ func (r *RPC) Logs(ctx context.Context, contract [20]byte, topic [32]byte, from,
 	return out, nil
 }
 
-// Senders implements Execution, batching eth_getTransactionByHash calls.
+// LatestHeader returns the header of the latest block.
+func (r *RPC) LatestHeader(ctx context.Context) (Header, error) {
+	return r.header(ctx, "latest")
+}
+
+// HeaderByHash returns the header of the block with the given hash.
+func (r *RPC) HeaderByHash(ctx context.Context, hash [32]byte) (Header, error) {
+	h, err := r.header(ctx, "0x"+hex.EncodeToString(hash[:]))
+	if err != nil {
+		return Header{}, err
+	}
+	if h.Hash != hash {
+		return Header{}, fmt.Errorf("asked for block %#x, got %#x", hash, h.Hash)
+	}
+	return h, nil
+}
+
+// header fetches one header by "latest" or by a 0x-prefixed hash.
+func (r *RPC) header(ctx context.Context, id string) (Header, error) {
+	method := "eth_getBlockByNumber"
+	if id != "latest" {
+		method = "eth_getBlockByHash"
+	}
+	var raw *rawHeader
+	if err := r.c.CallContext(ctx, &raw, method, id, false); err != nil {
+		return Header{}, fmt.Errorf("%s %s: %w", method, id, err)
+	}
+	if raw == nil {
+		return Header{}, fmt.Errorf("%s %s: %w", method, id, ErrNotFound)
+	}
+	h, err := raw.parse()
+	if err != nil {
+		return Header{}, fmt.Errorf("block %s: %w", id, err)
+	}
+	return h, nil
+}
+
+// Senders returns the sender of each transaction, in order, batching
+// eth_getTransactionByHash calls.
 func (r *RPC) Senders(ctx context.Context, txs [][32]byte) ([][20]byte, error) {
 	type rawTx struct {
 		From string `json:"from"`

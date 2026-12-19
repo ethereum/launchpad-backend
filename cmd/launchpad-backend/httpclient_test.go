@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ethereum/launchpad-backend/internal/depositindexer"
+	"github.com/ethereum/launchpad-backend/internal/execution"
 )
 
 func TestHTTPClientRedirects(t *testing.T) {
@@ -91,7 +91,7 @@ func TestExecutionRPCRedirects(t *testing.T) {
 	ctx := context.Background()
 	headers := map[string]string{"X-API-Key": "secret"}
 	chainID := func(path string) (uint64, error) {
-		el, err := depositindexer.DialRPC(ctx, origin.URL+path, headers, newHTTPClient(time.Second), time.Second)
+		el, err := execution.DialRPC(ctx, origin.URL+path, headers, newHTTPClient(time.Second), time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}

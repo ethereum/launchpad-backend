@@ -42,6 +42,12 @@ type Event struct {
 	Index                 uint64 // the deposit's position in the contract's tree
 }
 
+// Encode ABI-encodes e as the deposit contract's DepositEvent data.
+func (e Event) Encode() ([]byte, error) {
+	le := func(n uint64) []byte { return binary.LittleEndian.AppendUint64(nil, n) }
+	return event.Inputs.Pack(e.Pubkey[:], e.WithdrawalCredentials[:], le(uint64(e.Amount)), e.Signature[:], le(e.Index))
+}
+
 // Decode decodes a DepositEvent log's data and checks every field's length.
 func Decode(data []byte) (Event, error) {
 	values, err := event.Inputs.Unpack(data)

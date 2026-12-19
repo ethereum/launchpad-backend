@@ -35,16 +35,37 @@ type Server struct {
 	deposits      Deposits
 	chain         ChainSource
 	maxDepositLag time.Duration
+	gap           GapSource
+	maxGapAge     time.Duration
 	now           func() time.Time
 }
 
 var _ StrictServerInterface = (*Server)(nil)
 
-// NewServer returns a Server that reads the deposit index from deposits and
-// serves it while it is for chain's network and its cursor is within
-// maxDepositLag of now.
-func NewServer(deposits Deposits, chain ChainSource, maxDepositLag time.Duration) *Server {
-	return &Server{deposits: deposits, chain: chain, maxDepositLag: maxDepositLag, now: time.Now}
+// Config configures a Server.
+type Config struct {
+	// Deposits is the Postgres deposit index, served while it is for
+	// Chain's chain and deposit contract and its cursor is within
+	// MaxDepositLag of now.
+	Deposits      Deposits
+	Chain         ChainSource
+	MaxDepositLag time.Duration
+	// Gap is the deposit gap, trusted while its execution head is within
+	// MaxGapAge of now.
+	Gap       GapSource
+	MaxGapAge time.Duration
+}
+
+// NewServer returns a Server.
+func NewServer(cfg Config) *Server {
+	return &Server{
+		deposits:      cfg.Deposits,
+		chain:         cfg.Chain,
+		maxDepositLag: cfg.MaxDepositLag,
+		gap:           cfg.Gap,
+		maxGapAge:     cfg.MaxGapAge,
+		now:           time.Now,
+	}
 }
 
 // NewHandler returns the HTTP handler for the API.
@@ -244,11 +265,6 @@ func toValidator(v beacon.Validator) Validator {
 		Name:                       &name,
 		Lastattestationslot:        &lastAttestationSlot,
 	}
-}
-
-// GetValidatorDeposits is a stub.
-func (s *Server) GetValidatorDeposits(context.Context, GetValidatorDepositsRequestObject) (GetValidatorDepositsResponseObject, error) {
-	return nil, ErrNotImplemented
 }
 
 // GetValidatorsByWithdrawalCredentials returns one page of the validators

@@ -20,9 +20,24 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/ethereum/launchpad-backend/internal/deposit"
+	"github.com/ethereum/launchpad-backend/internal/execution"
 	"github.com/ethereum/launchpad-backend/internal/network"
 	"github.com/ethereum/launchpad-backend/internal/store"
 )
+
+// Execution is the subset of an execution node's JSON-RPC API the indexer
+// uses. *execution.RPC implements it.
+type Execution interface {
+	ChainID(ctx context.Context) (uint64, error)
+	BlockNumber(ctx context.Context) (uint64, error)
+	// Headers returns the canonical headers at the given heights, in order.
+	Headers(ctx context.Context, numbers []uint64) ([]execution.Header, error)
+	// Logs returns the logs with the given topic 0 emitted by contract in
+	// blocks from through to, inclusive.
+	Logs(ctx context.Context, contract [20]byte, topic [32]byte, from, to uint64) ([]execution.Log, error)
+	// Senders returns the sender of each transaction, in order.
+	Senders(ctx context.Context, txs [][32]byte) ([][20]byte, error)
+}
 
 // Store is the subset of store.Store the indexer uses.
 type Store interface {
@@ -223,7 +238,7 @@ func (x *Indexer) rewind(ctx context.Context, cur *store.Cursor) error {
 	return nil
 }
 
-func (x *Indexer) cursorAt(h Header) store.Cursor {
+func (x *Indexer) cursorAt(h execution.Header) store.Cursor {
 	return store.Cursor{
 		ChainID:     x.cfg.Network.ChainID,
 		Contract:    x.cfg.Network.DepositContract,
@@ -265,8 +280,8 @@ func (x *Indexer) indexRange(ctx context.Context, cur *store.Cursor, from, to ui
 		}
 		return 0, err
 	}
-	logs = slices.DeleteFunc(logs, func(l Log) bool { return l.Removed })
-	slices.SortFunc(logs, func(a, b Log) int {
+	logs = slices.DeleteFunc(logs, func(l execution.Log) bool { return l.Removed })
+	slices.SortFunc(logs, func(a, b execution.Log) int {
 		return cmp.Or(cmp.Compare(a.BlockNumber, b.BlockNumber), cmp.Compare(a.LogIndex, b.LogIndex))
 	})
 
@@ -333,7 +348,7 @@ func (x *Indexer) indexRange(ctx context.Context, cur *store.Cursor, from, to ui
 
 // senders returns each log's transaction sender, fetching each
 // transaction once.
-func (x *Indexer) senders(ctx context.Context, logs []Log) ([][20]byte, error) {
+func (x *Indexer) senders(ctx context.Context, logs []execution.Log) ([][20]byte, error) {
 	var hashes [][32]byte
 	pos := make(map[[32]byte]int)
 	for _, l := range logs {
@@ -361,7 +376,7 @@ func (x *Indexer) senders(ctx context.Context, logs []Log) ([][20]byte, error) {
 
 // checkLogBlocks checks that every log's block is canonical: its hash
 // equals the canonical header's at that height.
-func (x *Indexer) checkLogBlocks(ctx context.Context, logs []Log) error {
+func (x *Indexer) checkLogBlocks(ctx context.Context, logs []execution.Log) error {
 	var numbers []uint64
 	want := make(map[uint64][32]byte)
 	for _, l := range logs {

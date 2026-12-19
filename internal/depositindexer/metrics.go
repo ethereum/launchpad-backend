@@ -7,6 +7,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/ethereum/launchpad-backend/internal/execution"
 	"github.com/ethereum/launchpad-backend/internal/store"
 )
 
@@ -111,13 +112,13 @@ func (e instrumented) BlockNumber(ctx context.Context) (uint64, error) {
 	return v, err
 }
 
-func (e instrumented) Headers(ctx context.Context, numbers []uint64) ([]Header, error) {
+func (e instrumented) Headers(ctx context.Context, numbers []uint64) ([]execution.Header, error) {
 	v, err := e.Execution.Headers(ctx, numbers)
 	e.count("eth_getBlockByNumber", err)
 	return v, err
 }
 
-func (e instrumented) Logs(ctx context.Context, contract [20]byte, topic [32]byte, from, to uint64) ([]Log, error) {
+func (e instrumented) Logs(ctx context.Context, contract [20]byte, topic [32]byte, from, to uint64) ([]execution.Log, error) {
 	v, err := e.Execution.Logs(ctx, contract, topic, from, to)
 	e.count("eth_getLogs", err)
 	return v, err

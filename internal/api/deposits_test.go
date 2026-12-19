@@ -62,7 +62,12 @@ func freshCursor(now time.Time) *store.Cursor {
 // newServer returns a Server on the wall clock with a fresh, empty deposit
 // index.
 func newServer() *Server {
-	return NewServer(&fakeDeposits{cursor: freshCursor(time.Now())}, testChain, 10*time.Minute)
+	return testNewServer(&fakeDeposits{cursor: freshCursor(time.Now())}, staticGap{})
+}
+
+// testNewServer returns a Server with the default lags.
+func testNewServer(d Deposits, g GapSource) *Server {
+	return NewServer(Config{Deposits: d, Chain: testChain, MaxDepositLag: 10 * time.Minute, Gap: g, MaxGapAge: 36 * time.Second})
 }
 
 // unknownPubkey is in the deposit index but not the beacon index.
@@ -104,7 +109,7 @@ func TestGetValidatorsByDepositor(t *testing.T) {
 
 func TestGetValidatorsByDepositorPaging(t *testing.T) {
 	d := testDeposits()
-	s := NewServer(d, testChain, 10*time.Minute)
+	s := testNewServer(d, staticGap{})
 	s.now = func() time.Time { return testNow }
 	h := newHandler(t, s, staticIndex{testIndex(t)})
 
@@ -157,7 +162,7 @@ func TestGetValidatorsByDepositorUnavailable(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDeposits()
 			tt.edit(d)
-			s := NewServer(d, testChain, 10*time.Minute)
+			s := testNewServer(d, staticGap{})
 			s.now = func() time.Time { return testNow }
 			code, env := do(t, newHandler(t, s, staticIndex{testIndex(t)}), "/api/v1/validator/eth1/"+testAddress)
 			if code != http.StatusServiceUnavailable || env.Status != "ERROR: "+tt.want || env.Data != nil {
@@ -168,7 +173,7 @@ func TestGetValidatorsByDepositorUnavailable(t *testing.T) {
 }
 
 func TestGetValidatorsByDepositorChainUnknown(t *testing.T) {
-	s := NewServer(testDeposits(), staticChain{}, 10*time.Minute)
+	s := NewServer(Config{Deposits: testDeposits(), Chain: staticChain{}, MaxDepositLag: 10 * time.Minute, Gap: staticGap{}, MaxGapAge: 36 * time.Second})
 	s.now = func() time.Time { return testNow }
 	code, env := do(t, newHandler(t, s, staticIndex{testIndex(t)}), "/api/v1/validator/eth1/"+testAddress)
 	if code != http.StatusServiceUnavailable || env.Status != "ERROR: deposit index network not known yet" {

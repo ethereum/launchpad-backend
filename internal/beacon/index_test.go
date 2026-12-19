@@ -9,7 +9,10 @@ import (
 
 	apiv1 "github.com/attestantio/go-eth2-client/api/v1"
 	"github.com/attestantio/go-eth2-client/spec"
+	"github.com/attestantio/go-eth2-client/spec/deneb"
+	"github.com/attestantio/go-eth2-client/spec/electra"
 	"github.com/attestantio/go-eth2-client/spec/fulu"
+	"github.com/attestantio/go-eth2-client/spec/gloas"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 )
 
@@ -278,5 +281,77 @@ func TestSlotsBehind(t *testing.T) {
 	}
 	if got := (&Index{Slot: 1, GenesisTime: genesis}).SlotsBehind(at(50, 0)); got != 0 {
 		t.Errorf("no slot duration: %d, want 0", got)
+	}
+}
+
+func TestDeposited(t *testing.T) {
+	v := testValidator(1, 1)
+	pending := []*electra.PendingDeposit{{Pubkey: phase0.BLSPubKey{2}}, {Pubkey: phase0.BLSPubKey{1}}}
+	hash := phase0.Hash32{0xaa}
+	cases := []struct {
+		name  string
+		state *spec.VersionedBeaconState
+		// builder is whether pubkey 3 is a builder.
+		builder bool
+	}{
+		{"electra", &spec.VersionedBeaconState{Version: spec.DataVersionElectra, Electra: &electra.BeaconState{
+			Validators: []*phase0.Validator{v}, Balances: []phase0.Gwei{0}, PendingDeposits: pending,
+			LatestExecutionPayloadHeader: &deneb.ExecutionPayloadHeader{BlockHash: hash},
+		}}, false},
+		{"fulu", &spec.VersionedBeaconState{Version: spec.DataVersionFulu, Fulu: &fulu.BeaconState{
+			Validators: []*phase0.Validator{v}, Balances: []phase0.Gwei{0}, PendingDeposits: pending,
+			LatestExecutionPayloadHeader: &deneb.ExecutionPayloadHeader{BlockHash: hash},
+		}}, false},
+		{"gloas", &spec.VersionedBeaconState{Version: spec.DataVersionGloas, Gloas: &gloas.BeaconState{
+			Validators: []*phase0.Validator{v}, Balances: []phase0.Gwei{0}, PendingDeposits: pending,
+			Builders:        []*gloas.Builder{{PublicKey: phase0.BLSPubKey{3}}},
+			LatestBlockHash: hash,
+			// The current block's payload: its requests are not applied.
+			LatestExecutionPayloadBid: &gloas.ExecutionPayloadBid{BlockHash: phase0.Hash32{0xbb}},
+		}}, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			idx, err := BuildIndex(c.state, phase0.Root{}, testSlotsPerEpoch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !idx.HasCoverage || idx.CoverageHash != hash {
+				t.Errorf("coverage = %x, %v; want %x, true", idx.CoverageHash, idx.HasCoverage, hash)
+			}
+			for pk, want := range map[byte]bool{1: true, 2: true, 3: c.builder, 4: false} {
+				if got := idx.Deposited(phase0.BLSPubKey{pk}); got != want {
+					t.Errorf("Deposited(%d) = %v, want %v", pk, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestNoCoverageBeforeElectra(t *testing.T) {
+	state := &spec.VersionedBeaconState{Version: spec.DataVersionDeneb, Deneb: &deneb.BeaconState{
+		Validators: []*phase0.Validator{testValidator(1, 1)}, Balances: []phase0.Gwei{0},
+		LatestExecutionPayloadHeader: &deneb.ExecutionPayloadHeader{BlockHash: phase0.Hash32{0xaa}},
+	}}
+	idx, err := BuildIndex(state, phase0.Root{}, testSlotsPerEpoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx.HasCoverage {
+		t.Error("a Deneb index has coverage")
+	}
+	if !idx.Deposited(phase0.BLSPubKey{1}) || idx.Deposited(phase0.BLSPubKey{2}) {
+		t.Error("Deposited is wrong for a Deneb index")
+	}
+}
+
+func TestBuildIndexRejectsNilDepositEntries(t *testing.T) {
+	for name, state := range map[string]*spec.VersionedBeaconState{
+		"pending deposit": {Version: spec.DataVersionFulu, Fulu: &fulu.BeaconState{PendingDeposits: []*electra.PendingDeposit{nil}}},
+		"builder":         {Version: spec.DataVersionGloas, Gloas: &gloas.BeaconState{Builders: []*gloas.Builder{nil}}},
+	} {
+		if _, err := BuildIndex(state, phase0.Root{}, testSlotsPerEpoch); err == nil {
+			t.Errorf("built an index with a nil %s", name)
+		}
 	}
 }

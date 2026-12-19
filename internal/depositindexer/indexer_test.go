@@ -18,6 +18,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 
+	"github.com/ethereum/launchpad-backend/internal/execution"
 	"github.com/ethereum/launchpad-backend/internal/network"
 	"github.com/ethereum/launchpad-backend/internal/store"
 )
@@ -122,15 +123,15 @@ func (c *fakeChain) BlockNumber(context.Context) (uint64, error) {
 	return c.head, nil
 }
 
-func (c *fakeChain) Headers(_ context.Context, numbers []uint64) ([]Header, error) {
+func (c *fakeChain) Headers(_ context.Context, numbers []uint64) ([]execution.Header, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]Header, len(numbers))
+	out := make([]execution.Header, len(numbers))
 	for i, n := range numbers {
 		if n > c.head {
 			return nil, fmt.Errorf("no block %d", n)
 		}
-		out[i] = Header{Number: n, Hash: c.hash(n), Time: 1000 + n}
+		out[i] = execution.Header{Number: n, Hash: c.hash(n), Time: 1000 + n}
 		if n > 0 {
 			out[i].ParentHash = c.hash(n - 1)
 		}
@@ -138,17 +139,17 @@ func (c *fakeChain) Headers(_ context.Context, numbers []uint64) ([]Header, erro
 	return out, nil
 }
 
-func (c *fakeChain) Logs(_ context.Context, _ [20]byte, _ [32]byte, from, to uint64) ([]Log, error) {
+func (c *fakeChain) Logs(_ context.Context, _ [20]byte, _ [32]byte, from, to uint64) ([]execution.Log, error) {
 	c.mu.Lock()
 	c.logCalls = append(c.logCalls, [2]uint64{from, to})
 	if c.failLogsAbove > 0 && to-from+1 > c.failLogsAbove {
 		c.mu.Unlock()
 		return nil, errors.New("query returned more than 10000 results")
 	}
-	var out []Log
+	var out []execution.Log
 	for b := from; b <= to; b++ {
 		for i, l := range c.logs[b] {
-			out = append(out, Log{BlockNumber: b, BlockHash: c.hash(b), TxHash: l.tx, LogIndex: uint32(i), Data: l.data})
+			out = append(out, execution.Log{BlockNumber: b, BlockHash: c.hash(b), TxHash: l.tx, LogIndex: uint32(i), Data: l.data})
 		}
 	}
 	hook := c.afterLogs
@@ -406,7 +407,7 @@ func TestCommitRefusedWhenCursorMoved(t *testing.T) {
 		t.Fatal("first range not committed")
 	}
 
-	other := x.cursorAt(Header{Number: start + 15, Hash: c.hash(start + 15), Time: 0})
+	other := x.cursorAt(execution.Header{Number: start + 15, Hash: c.hash(start + 15), Time: 0})
 	other.BlockTime = st.cursor.BlockTime
 	c.afterLogs = func() { st.cursor = &other }
 	if _, err := x.step(context.Background()); !errors.Is(err, store.ErrCursorMoved) {

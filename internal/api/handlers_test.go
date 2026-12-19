@@ -94,7 +94,7 @@ func testIndex(t *testing.T) *beacon.Index {
 
 func testServer(t *testing.T) http.Handler {
 	t.Helper()
-	s := NewServer(testDeposits(), testChain, 10*time.Minute)
+	s := testNewServer(testDeposits(), staticGap{})
 	s.now = func() time.Time { return testNow }
 	return newHandler(t, s, staticIndex{testIndex(t)})
 }

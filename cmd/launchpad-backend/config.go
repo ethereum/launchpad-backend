@@ -42,6 +42,15 @@ type apiConfig struct {
 	MaxDepositLag    time.Duration `mapstructure:"max-deposit-lag"`
 	CORSOrigins      []string      `mapstructure:"cors-origins"`
 	MaxIndexLag      uint64        `mapstructure:"max-index-lag"`
+
+	// Network, if set, is checked against the beacon node's chain.
+	Network      string `mapstructure:"network"`
+	ExecutionURL string `mapstructure:"execution-url"`
+	// ExecutionHeaders are like depositIndexerConfig's. Never log them.
+	ExecutionHeaders []string      `mapstructure:"execution-header"`
+	MaxGapAge        time.Duration `mapstructure:"max-gap-age"`
+	MaxGapBlocks     int           `mapstructure:"max-gap-blocks"`
+	ExecutionPoll    time.Duration `mapstructure:"execution-poll"`
 }
 
 // beaconHeaders parses BeaconHeaders into a header map.
@@ -62,6 +71,21 @@ func (c apiConfig) validate() error {
 	}
 	if len(c.CORSOrigins) == 0 {
 		return errors.New(`cors-origins must list at least one origin, or "*"`)
+	}
+	if c.ExecutionURL == "" {
+		return errors.New("execution-url is required")
+	}
+	if c.MaxGapAge <= 0 {
+		return errors.New("max-gap-age must be positive")
+	}
+	if c.MaxGapBlocks < 1 {
+		return errors.New("max-gap-blocks must be at least 1")
+	}
+	if c.ExecutionPoll <= 0 {
+		return errors.New("execution-poll must be positive")
+	}
+	if _, err := parseHeaders("execution-header", c.ExecutionHeaders); err != nil {
+		return err
 	}
 	_, err := c.beaconHeaders()
 	return err
@@ -205,6 +229,12 @@ func newAPICmd(run apiRunner) *cobra.Command {
 	f.Duration("max-deposit-lag", 10*time.Minute, "how old the deposit index may be before validator/eth1/{address} returns 503")
 	f.Uint64("max-index-lag", 4, "slots the beacon index may trail the wall clock before /readyz returns 503")
 	f.StringSlice("cors-origins", []string{"*"}, `origins browsers may call the API from; "*" for any (env: comma-separated)`)
+	f.String("network", "", "network preset to check the beacon node's chain against: mainnet or hoodi (optional)")
+	f.String("execution-url", "", "execution node JSON-RPC URL, paired with beacon-url, for validator/{pubkeys}/deposits (required)")
+	f.StringArray("execution-header", nil, `extra header for execution node requests, "Name: value"; repeatable (env: comma-separated)`)
+	f.Duration("max-gap-age", 36*time.Second, "how old the execution head may be before validator/{pubkeys}/deposits returns 503")
+	f.Int("max-gap-blocks", 64, "most execution blocks to walk back to the beacon state before validator/{pubkeys}/deposits returns 503")
+	f.Duration("execution-poll", 2*time.Second, "how often to poll the execution head for new deposits")
 	return cmd
 }
 
