@@ -26,6 +26,17 @@ type fakeClient struct {
 	requested []string
 	release   chan struct{} // if non-nil, each fetch waits for a value
 	fail      bool
+	// spec is served by Spec. nil means SLOTS_PER_EPOCH 32.
+	spec map[string]any
+}
+
+func (f *fakeClient) Spec(context.Context, *api.SpecOpts) (*api.Response[map[string]any], error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.spec == nil {
+		return &api.Response[map[string]any]{Data: map[string]any{"SLOTS_PER_EPOCH": uint64(32)}}, nil
+	}
+	return &api.Response[map[string]any]{Data: f.spec}, nil
 }
 
 func (f *fakeClient) Events(_ context.Context, opts *api.EventsOpts) error {
@@ -172,5 +183,35 @@ func TestKeepsPreviousIndexOnFailure(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 	if got := idx.Current().Slot; got != 1 {
 		t.Errorf("slot %d after failed fetch, want 1", got)
+	}
+}
+
+func TestUsesSlotsPerEpochFromSpec(t *testing.T) {
+	f := &fakeClient{spec: map[string]any{"SLOTS_PER_EPOCH": uint64(8)}}
+	idx := start(t, f)
+	f.sendHead(17)
+	waitFor(t, "slot 17", slotIs(idx, 17))
+	if got := idx.Current().Epoch; got != 2 {
+		t.Errorf("epoch %d at slot 17 with 8 slots per epoch, want 2", got)
+	}
+}
+
+func TestRunFailsWithoutSlotsPerEpoch(t *testing.T) {
+	specs := map[string]map[string]any{
+		"missing": {"SECONDS_PER_SLOT": uint64(12)},
+		"zero":    {"SLOTS_PER_EPOCH": uint64(0)},
+		"string":  {"SLOTS_PER_EPOCH": "32"},
+	}
+	for name, spec := range specs {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeClient{spec: spec}
+			err := NewIndexer(f, time.Second, slog.New(slog.DiscardHandler)).Run(context.Background())
+			if err == nil || !strings.Contains(err.Error(), "SLOTS_PER_EPOCH") {
+				t.Errorf("Run returned %v, want a SLOTS_PER_EPOCH error", err)
+			}
+			if len(f.requests()) != 0 {
+				t.Errorf("fetched states without a spec: %v", f.requests())
+			}
+		})
 	}
 }

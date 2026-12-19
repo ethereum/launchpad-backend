@@ -1,14 +1,21 @@
 package api
 
 import (
+	"cmp"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
+	"time"
 
+	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/getkin/kin-openapi/openapi3filter"
 	"github.com/go-chi/chi/v5"
@@ -20,22 +27,19 @@ import (
 // ErrNotImplemented is returned by handlers that are still stubs.
 var ErrNotImplemented = errors.New("not implemented")
 
-// IndexSource provides the latest beacon index.
-type IndexSource interface {
-	// Current returns the latest Index, or nil if none has been built yet.
-	Current() *beacon.Index
-}
-
 // Server implements StrictServerInterface.
+//
+// Handlers of the operations in indexOperations read the beacon index with
+// indexFrom. The index middleware has already answered 503 if there is none.
 type Server struct {
-	index IndexSource
+	now func() time.Time
 }
 
 var _ StrictServerInterface = (*Server)(nil)
 
-// NewServer returns a Server that reads beacon data from index.
-func NewServer(index IndexSource) *Server {
-	return &Server{index: index}
+// NewServer returns a Server.
+func NewServer() *Server {
+	return &Server{now: time.Now}
 }
 
 // NewHandler returns the HTTP handler for the API.
@@ -43,7 +47,9 @@ func NewServer(index IndexSource) *Server {
 // Requests are validated against the embedded OpenAPI spec (patterns,
 // item limits, ranges) before they reach s. Every response, including
 // routing and validation errors, uses the {status, data} envelope.
-func NewHandler(s StrictServerInterface, log *slog.Logger) (http.Handler, error) {
+// Operations that read the beacon index get it from index, once per request,
+// and answer 503 while it has none.
+func NewHandler(s StrictServerInterface, index IndexSource, log *slog.Logger) (http.Handler, error) {
 	spec, err := GetSwagger()
 	if err != nil {
 		return nil, fmt.Errorf("load embedded OpenAPI spec: %w", err)
@@ -74,13 +80,17 @@ func NewHandler(s StrictServerInterface, log *slog.Logger) (http.Handler, error)
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	})
 
-	strict := NewStrictHandlerWithOptions(s, nil, StrictHTTPServerOptions{
+	strict := NewStrictHandlerWithOptions(s, []StrictMiddlewareFunc{indexMiddleware(index)}, StrictHTTPServerOptions{
 		RequestErrorHandlerFunc: func(w http.ResponseWriter, _ *http.Request, err error) {
 			writeError(w, http.StatusBadRequest, err.Error())
 		},
 		ResponseErrorHandlerFunc: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, ErrNotImplemented) {
 				writeError(w, http.StatusNotImplemented, err.Error())
+				return
+			}
+			if errors.Is(err, errIndexNotReady) {
+				writeError(w, http.StatusServiceUnavailable, err.Error())
 				return
 			}
 			log.Error("handler error", "path", r.URL.Path, "err", err)
@@ -102,19 +112,124 @@ func writeError(w http.ResponseWriter, code int, msg string) {
 	_ = json.NewEncoder(w).Encode(ErrorEnvelope{Status: "ERROR: " + msg, Data: nil})
 }
 
-// GetLatestEpoch is a stub.
-func (s *Server) GetLatestEpoch(context.Context, GetLatestEpochRequestObject) (GetLatestEpochResponseObject, error) {
-	return nil, ErrNotImplemented
+// maxEpoch is how FAR_FUTURE_EPOCH (and anything else above int64) is
+// serialized, as beaconcha.in does.
+const maxEpoch = math.MaxInt64
+
+// APR formula constants: BASE_REWARD_FACTOR and epochs per year
+// (365.25 days / 384 s).
+const (
+	baseRewardFactor = 64
+	epochsPerYear    = 82181.25
+)
+
+// GetLatestEpoch returns the index's epoch and its active validator count.
+func (s *Server) GetLatestEpoch(ctx context.Context, _ GetLatestEpochRequestObject) (GetLatestEpochResponseObject, error) {
+	idx, err := indexFrom(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return GetLatestEpoch200JSONResponse{
+		Status: GetLatestEpoch200JSONResponseBodyStatusOK,
+		Data: EpochSummary{
+			Epoch:           clampInt64(uint64(idx.Epoch)),
+			Validatorscount: clampInt64(idx.ActiveValidators),
+		},
+	}, nil
 }
 
-// GetLatestEthstore is a stub.
-func (s *Server) GetLatestEthstore(context.Context, GetLatestEthstoreRequestObject) (GetLatestEthstoreResponseObject, error) {
-	return nil, ErrNotImplemented
+// GetLatestEthstore returns the active stake, the APR derived from it and
+// the number of days since genesis.
+func (s *Server) GetLatestEthstore(ctx context.Context, _ GetLatestEthstoreRequestObject) (GetLatestEthstoreResponseObject, error) {
+	idx, err := indexFrom(ctx)
+	if err != nil {
+		return nil, err
+	}
+	stakeGwei := float64(idx.ActiveEffectiveBalance)
+	apr := 0.0
+	if stakeGwei > 0 {
+		// APR = BASE_REWARD_FACTOR * epochs per year / sqrt(total ETH * 1e9),
+		// and total ETH * 1e9 is the stake in gwei.
+		apr = baseRewardFactor * epochsPerYear / math.Sqrt(stakeGwei)
+	}
+	day := max(0, int(s.now().Sub(idx.GenesisTime)/(24*time.Hour)))
+	return GetLatestEthstore200JSONResponse{
+		Status: GetLatestEthstore200JSONResponseBodyStatusOK,
+		Data: Ethstore{
+			Apr:                     apr,
+			Day:                     &day,
+			EffectiveBalancesSumWei: stakeGwei * 1e9,
+		},
+	}, nil
 }
 
-// GetValidators is a stub.
-func (s *Server) GetValidators(context.Context, GetValidatorsRequestObject) (GetValidatorsResponseObject, error) {
-	return nil, ErrNotImplemented
+// GetValidators returns the validators named by index or pubkey, deduplicated
+// and sorted by index. Unknown ones are omitted.
+func (s *Server) GetValidators(ctx context.Context, req GetValidatorsRequestObject) (GetValidatorsResponseObject, error) {
+	idx, err := indexFrom(ctx)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[phase0.ValidatorIndex]struct{}, len(req.IndexOrPubkey))
+	found := make([]beacon.Validator, 0, len(req.IndexOrPubkey))
+	for _, item := range req.IndexOrPubkey {
+		vi, ok := lookupValidator(idx, item)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[vi]; dup {
+			continue
+		}
+		seen[vi] = struct{}{}
+		if v, ok := idx.Validator(vi); ok {
+			found = append(found, v)
+		}
+	}
+	slices.SortFunc(found, func(a, b beacon.Validator) int { return cmp.Compare(a.Index, b.Index) })
+
+	data := make([]Validator, len(found))
+	for i, v := range found {
+		data[i] = toValidator(v)
+	}
+	return GetValidators200JSONResponse{Status: GetValidators200JSONResponseBodyStatusOK, Data: data}, nil
+}
+
+// lookupValidator resolves a decimal index or a hex pubkey. The spec has
+// already checked the item's format.
+func lookupValidator(idx *beacon.Index, item string) (phase0.ValidatorIndex, bool) {
+	if len(item) < 2*len(phase0.BLSPubKey{}) {
+		n, err := strconv.ParseUint(item, 10, 64)
+		if err != nil {
+			// Too large for uint64, so no such validator.
+			return 0, false
+		}
+		return phase0.ValidatorIndex(n), true
+	}
+	var pk phase0.BLSPubKey
+	if !decodeHex(pk[:], item) {
+		return 0, false
+	}
+	return idx.ValidatorIndex(pk)
+}
+
+func toValidator(v beacon.Validator) Validator {
+	name := ""
+	lastAttestationSlot := 0
+	return Validator{
+		Validatorindex:             clampInt64(uint64(v.Index)),
+		Pubkey:                     hexString(v.PublicKey[:]),
+		Withdrawalcredentials:      hexString(v.WithdrawalCredentials),
+		Balance:                    clampInt64(uint64(v.Balance)),
+		Effectivebalance:           clampInt64(uint64(v.EffectiveBalance)),
+		Slashed:                    v.Slashed,
+		Activationeligibilityepoch: clampInt64(uint64(v.ActivationEligibilityEpoch)),
+		Activationepoch:            clampInt64(uint64(v.ActivationEpoch)),
+		Exitepoch:                  clampInt64(uint64(v.ExitEpoch)),
+		Withdrawableepoch:          clampInt64(uint64(v.WithdrawableEpoch)),
+		Status:                     ValidatorStatus(v.Status.String()),
+		Name:                       &name,
+		Lastattestationslot:        &lastAttestationSlot,
+	}
 }
 
 // GetValidatorDeposits is a stub.
@@ -127,9 +242,75 @@ func (s *Server) GetValidatorsByDepositor(context.Context, GetValidatorsByDeposi
 	return nil, ErrNotImplemented
 }
 
-// GetValidatorsByWithdrawalCredentials is a stub.
-func (s *Server) GetValidatorsByWithdrawalCredentials(context.Context, GetValidatorsByWithdrawalCredentialsRequestObject) (GetValidatorsByWithdrawalCredentialsResponseObject, error) {
-	return nil, ErrNotImplemented
+// GetValidatorsByWithdrawalCredentials returns one page of the validators
+// withdrawing to an address (0x01 and 0x02 credentials), or with exactly the
+// given 32-byte credentials, in ascending index order.
+func (s *Server) GetValidatorsByWithdrawalCredentials(ctx context.Context, req GetValidatorsByWithdrawalCredentialsRequestObject) (GetValidatorsByWithdrawalCredentialsResponseObject, error) {
+	idx, err := indexFrom(ctx)
+	if err != nil {
+		return nil, err
+	}
+	limit, offset := 100, 0
+	if req.Params.Limit != nil {
+		limit = *req.Params.Limit
+	}
+	if req.Params.Offset != nil {
+		offset = *req.Params.Offset
+	}
+
+	var matches []phase0.ValidatorIndex
+	var addr beacon.Address
+	var creds [32]byte
+	switch {
+	case decodeHex(addr[:], req.WithdrawalCredentialsOrEth1address):
+		matches = beacon.Page(idx.ByWithdrawalAddress(addr), offset, limit)
+	case decodeHex(creds[:], req.WithdrawalCredentialsOrEth1address):
+		matches = idx.ByWithdrawalCredentials(creds, offset, limit)
+	default:
+		// The spec pattern admits only the two lengths above.
+		return nil, fmt.Errorf("unexpected withdrawal credentials parameter length %d", len(req.WithdrawalCredentialsOrEth1address))
+	}
+
+	data := make([]ValidatorIndexRef, 0, len(matches))
+	for _, vi := range matches {
+		v, ok := idx.Validator(vi)
+		if !ok {
+			return nil, fmt.Errorf("index lookup returned unknown validator %d", vi)
+		}
+		data = append(data, ValidatorIndexRef{
+			Publickey:      hexString(v.PublicKey[:]),
+			Validatorindex: clampInt64(uint64(vi)),
+		})
+	}
+	return GetValidatorsByWithdrawalCredentials200JSONResponse{
+		Status: GetValidatorsByWithdrawalCredentials200JSONResponseBodyStatusOK,
+		Data:   data,
+	}, nil
+}
+
+// decodeHex decodes s, with or without a 0x prefix, into dst. It reports
+// false unless s holds exactly len(dst) bytes of valid hex.
+func decodeHex(dst []byte, s string) bool {
+	s = strings.TrimPrefix(s, "0x")
+	if len(s) != 2*len(dst) {
+		return false
+	}
+	_, err := hex.Decode(dst, []byte(s))
+	return err == nil
+}
+
+// hexString encodes b as 0x-prefixed lowercase hex.
+func hexString(b []byte) string {
+	return "0x" + hex.EncodeToString(b)
+}
+
+// clampInt64 converts n to int64, clamping values above math.MaxInt64.
+// That maps FAR_FUTURE_EPOCH to 9223372036854775807, as beaconcha.in does.
+func clampInt64(n uint64) int64 {
+	if n > maxEpoch {
+		return maxEpoch
+	}
+	return int64(n)
 }
 
 // validationMessage turns a request validation error into a one-line
