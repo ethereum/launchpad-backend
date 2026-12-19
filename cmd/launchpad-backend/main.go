@@ -3,7 +3,7 @@
 // Subcommands:
 //
 //	api              serve the HTTP API, indexing beacon state in memory
-//	deposit-indexer  index deposit contract logs into Postgres (not implemented yet)
+//	deposit-indexer  index deposit contract logs into Postgres
 //
 // Every setting can be given, highest priority first, as a command-line
 // flag (--beacon-url), an environment variable (LAUNCHPAD_BEACON_URL), a key

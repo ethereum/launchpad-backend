@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -37,18 +38,18 @@ type apiConfig struct {
 
 // beaconHeaders parses BeaconHeaders into a header map.
 func (c apiConfig) beaconHeaders() (map[string]string, error) {
-	return parseHeaders(c.BeaconHeaders)
+	return parseHeaders("beacon-header", c.BeaconHeaders)
 }
 
-// parseHeaders parses "Name: value" pairs. Errors name the position but
-// never quote the input, which may hold a credential.
-func parseHeaders(pairs []string) (map[string]string, error) {
+// parseHeaders parses the "Name: value" pairs of setting. Errors name the
+// position but never quote the input, which may hold a credential.
+func parseHeaders(setting string, pairs []string) (map[string]string, error) {
 	headers := make(map[string]string, len(pairs))
 	for i, pair := range pairs {
 		name, value, ok := strings.Cut(pair, ":")
 		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
 		if !ok || !httpguts.ValidHeaderFieldName(name) || value == "" || !httpguts.ValidHeaderFieldValue(value) {
-			return nil, fmt.Errorf("beacon-header %d: want \"Name: value\" with a non-empty name and value", i+1)
+			return nil, fmt.Errorf("%s %d: want \"Name: value\" with a non-empty name and value", setting, i+1)
 		}
 		headers[name] = value
 	}
@@ -58,6 +59,71 @@ func parseHeaders(pairs []string) (map[string]string, error) {
 // depositIndexerConfig holds the settings of the deposit-indexer subcommand.
 type depositIndexerConfig struct {
 	commonConfig `mapstructure:",squash"`
+
+	Network string `mapstructure:"network"`
+	// DatabaseURL holds the password unless PGPASSWORD supplies it. Never
+	// log it.
+	DatabaseURL      string `mapstructure:"database-url"`
+	DatabaseMaxConns int32  `mapstructure:"database-max-conns"`
+	ExecutionURL     string `mapstructure:"execution-url"`
+	// ExecutionHeaders are "Name: value" headers for the execution node,
+	// e.g. an API key. Never log them.
+	ExecutionHeaders []string `mapstructure:"execution-header"`
+	// ExecutionTimeout bounds each execution node call.
+	ExecutionTimeout time.Duration `mapstructure:"execution-timeout"`
+	// BeaconURL, if set, is a beacon node to check the network against.
+	BeaconURL string `mapstructure:"beacon-url"`
+	// BeaconHeaders are like apiConfig's. Never log them.
+	BeaconHeaders []string      `mapstructure:"beacon-header"`
+	Confirmations uint64        `mapstructure:"confirmations"`
+	Rewind        uint64        `mapstructure:"rewind"`
+	LogRange      uint64        `mapstructure:"log-range"`
+	PollInterval  time.Duration `mapstructure:"poll-interval"`
+	// SessionTimeout is how long Postgres keeps the indexer lock once the
+	// indexer goes silent.
+	SessionTimeout time.Duration `mapstructure:"session-timeout"`
+
+	// Overrides for the network preset. Empty keeps the preset's value.
+	ChainID            string `mapstructure:"chain-id"`
+	DepositContract    string `mapstructure:"deposit-contract"`
+	StartBlock         string `mapstructure:"start-block"`
+	GenesisForkVersion string `mapstructure:"genesis-fork-version"`
+}
+
+// validate checks the settings that have no usable default.
+func (c depositIndexerConfig) validate() error {
+	if c.Network == "" && c.BeaconURL == "" {
+		return errors.New("network or beacon-url is required")
+	}
+	if c.DatabaseURL == "" {
+		return errors.New("database-url is required")
+	}
+	// The indexer lock holds one connection for the whole run; migrating
+	// and committing need another.
+	if c.DatabaseMaxConns < 2 {
+		return errors.New("database-max-conns must be at least 2")
+	}
+	if c.ExecutionURL == "" {
+		return errors.New("execution-url is required")
+	}
+	if c.ExecutionTimeout <= 0 {
+		return errors.New("execution-timeout must be positive")
+	}
+	if c.LogRange == 0 {
+		return errors.New("log-range must be at least 1")
+	}
+	if c.PollInterval <= 0 {
+		return errors.New("poll-interval must be positive")
+	}
+	// The keepalive pings every quarter of it.
+	if c.SessionTimeout < 4*time.Second {
+		return errors.New("session-timeout must be at least 4s")
+	}
+	if _, err := parseHeaders("execution-header", c.ExecutionHeaders); err != nil {
+		return err
+	}
+	_, err := parseHeaders("beacon-header", c.BeaconHeaders)
+	return err
 }
 
 type (
@@ -106,7 +172,7 @@ func newAPICmd(run apiRunner) *cobra.Command {
 }
 
 func newDepositIndexerCmd(run depositIndexerRunner) *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "deposit-indexer",
 		Short: "Index deposit contract logs into Postgres",
 		Args:  cobra.NoArgs,
@@ -116,9 +182,31 @@ func newDepositIndexerCmd(run depositIndexerRunner) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if err := cfg.validate(); err != nil {
+				return err
+			}
 			return run(cmd.Context(), log, cfg)
 		},
 	}
+	f := cmd.Flags()
+	f.String("network", "", "network preset: mainnet or hoodi (required unless beacon-url is set)")
+	f.String("beacon-url", "", "beacon node REST API URL to read and check the chain ID, deposit contract and genesis fork version against (optional)")
+	f.StringArray("beacon-header", nil, `extra header for beacon node requests, "Name: value"; repeatable (env: comma-separated)`)
+	f.String("database-url", "", "Postgres URL for a read-write user (required); prefer LAUNCHPAD_DATABASE_URL, and PGPASSWORD for the password")
+	f.Int32("database-max-conns", 4, "most Postgres connections to open (at least 2); overrides pool_max_conns in database-url")
+	f.String("execution-url", "", "execution node JSON-RPC URL (required)")
+	f.StringArray("execution-header", nil, `extra header for execution node requests, "Name: value"; repeatable (env: comma-separated)`)
+	f.Duration("execution-timeout", 30*time.Second, "longest one execution node call (or batch) may take; a timed-out eth_getLogs halves the range")
+	f.Uint64("confirmations", 12, "blocks to stay behind the execution head")
+	f.Uint64("rewind", 64, "blocks to delete and re-index after a reorg")
+	f.Uint64("log-range", 2000, "most blocks per eth_getLogs call (halved when the node rejects a range)")
+	f.Duration("poll-interval", 12*time.Second, "how long to wait when caught up, and after an error")
+	f.Duration("session-timeout", time.Minute, "how long Postgres keeps the indexer lock after the indexer goes silent, e.g. its host went down; a standby indexer takes over then (at least 4s)")
+	f.String("chain-id", "", "override the preset's chain ID")
+	f.String("deposit-contract", "", "override the preset's deposit contract address")
+	f.String("start-block", "", "override the preset's first block to index")
+	f.String("genesis-fork-version", "", "override the preset's genesis fork version (4 bytes hex)")
+	return cmd
 }
 
 // loadConfig fills dst from cmd's flags, LAUNCHPAD_* environment variables
