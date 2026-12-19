@@ -131,26 +131,28 @@ func TestAggregates(t *testing.T) {
 
 func TestLookups(t *testing.T) {
 	// 0: 0x01 to address 7. 1: 0x02 to address 7. 2: 0x01 to address 8.
-	// 3: 0x00. 4: 0x01 to address 7.
+	// 3: 0x00. 4: 0x01 to address 7. 5: 0x01 to address 7, nonzero byte 5.
 	v1 := testValidator(1, 7)
 	v1.WithdrawalCredentials[0] = 0x02
 	bls := testValidator(3, 9)
 	bls.WithdrawalCredentials[0] = 0x00
-	validators := []*phase0.Validator{testValidator(0, 7), v1, testValidator(2, 8), bls, testValidator(4, 7)}
+	padded := testValidator(5, 7)
+	padded.WithdrawalCredentials[5] = 0xff
+	validators := []*phase0.Validator{testValidator(0, 7), v1, testValidator(2, 8), bls, testValidator(4, 7), padded}
 	idx := build(t, validators, nil)
 
 	if i, ok := idx.ValidatorIndex(phase0.BLSPubKey{4}); !ok || i != 4 {
 		t.Errorf("pubkey 4: %d %v", i, ok)
 	}
-	if _, ok := idx.ValidatorIndex(phase0.BLSPubKey{5}); ok {
+	if _, ok := idx.ValidatorIndex(phase0.BLSPubKey{6}); ok {
 		t.Error("unknown pubkey found")
 	}
-	if _, ok := idx.Validator(5); ok {
+	if _, ok := idx.Validator(6); ok {
 		t.Error("validator past the end found")
 	}
 
 	addr7 := Address{19: 7}
-	if got := idx.ByWithdrawalAddress(addr7); !slices.Equal(got, []phase0.ValidatorIndex{0, 1, 4}) {
+	if got := idx.ByWithdrawalAddress(addr7); !slices.Equal(got, []phase0.ValidatorIndex{0, 1, 4, 5}) {
 		t.Errorf("address 7: %v", got)
 	}
 	if got := idx.ByWithdrawalAddress(Address{19: 9}); got != nil {
@@ -171,6 +173,8 @@ func TestLookups(t *testing.T) {
 		{"0x01 past the end", creds(0x01, 7), 2, 100, nil},
 		{"0x00 exact", [32]byte(bls.WithdrawalCredentials), 0, 100, []phase0.ValidatorIndex{3}},
 		{"0x00 past the end", [32]byte(bls.WithdrawalCredentials), 1, 100, nil},
+		{"0x01 nonzero padding", [32]byte(padded.WithdrawalCredentials), 0, 100, []phase0.ValidatorIndex{5}},
+		{"0x01 query padding differs", [32]byte{0: 0x01, 1: 0xaa, 31: 7}, 0, 100, nil},
 		{"no match", creds(0x01, 9), 0, 100, nil},
 	}
 	for _, tt := range tests {

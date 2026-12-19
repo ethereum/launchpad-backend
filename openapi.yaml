@@ -481,7 +481,7 @@ components:
       required: [apr, effective_balances_sum_wei]
       properties:
         day:
-          description: Days since genesis at the time of the snapshot.
+          description: Days since genesis, as of the request.
           type: integer
         apr:
           description: Network APR as a fraction (`0.03` = 3%).

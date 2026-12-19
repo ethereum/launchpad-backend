@@ -7,6 +7,7 @@
 package beacon
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"time"
@@ -171,9 +172,11 @@ func (x *Index) ByWithdrawalCredentials(creds [32]byte, offset, limit int) []pha
 	switch creds[0] {
 	case prefixExecution, prefixCompounding:
 		// Both prefixes share an address bucket: keep the exact matches.
+		// Bytes 1-11 are compared too: the deposit contract accepts any
+		// credentials, so they need not be zero.
 		var out []phase0.ValidatorIndex
 		for _, vi := range x.byAddress[Address(creds[12:])] {
-			if x.validators[vi].WithdrawalCredentials[0] != creds[0] {
+			if !bytes.Equal(x.validators[vi].WithdrawalCredentials, creds[:]) {
 				continue
 			}
 			if offset > 0 {
