@@ -105,6 +105,11 @@ func TestConfigErrors(t *testing.T) {
 	}{
 		{"missing file", []string{"--config", filepath.Join(t.TempDir(), "nope.yaml")}, nil, "read config file"},
 		{"bad duration in file", []string{"--config", writeConfig(t, "state-timeout: soon\n")}, nil, "parse config"},
+		{"unitless duration in file", []string{"--config", writeConfig(t, "state-timeout: 30\n")}, nil, "has no unit"},
+		{"unitless float duration in file", []string{"--config", writeConfig(t, "max-gap-age: 1.5\n")}, nil, "has no unit"},
+		{"unitless duration in env", nil, map[string]string{"LAUNCHPAD_STATE_TIMEOUT": "30"}, "parse config"},
+		{"zero state timeout", []string{"--state-timeout", "0s"}, nil, "state-timeout must be positive"},
+		{"negative state timeout in file", []string{"--config", writeConfig(t, "state-timeout: -1m\n")}, nil, "state-timeout must be positive"},
 		{"bad log level in env", nil, map[string]string{"LAUNCHPAD_LOG_LEVEL": "loud"}, "log-level"},
 		{"unknown flag", []string{"--nope"}, nil, "unknown flag"},
 		{"no database", nil, map[string]string{"LAUNCHPAD_DATABASE_URL": ""}, "database-url is required"},
