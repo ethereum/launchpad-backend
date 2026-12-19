@@ -917,12 +917,14 @@ Suggested order, one commit (or PR) each:
    for a sample of addresses and pubkeys. Then point a Launchpad build at us
    with `REACT_APP_LAUNCHPAD_API_URL`.
 9. **Head events follow redirects with our headers.** Beacon and execution
-   requests use a client that refuses redirects to another scheme or host,
-   because Go copies custom headers such as `X-API-KEY` onto redirects.
+   requests use a client that refuses redirects to another scheme or host.
    go-eth2-client's event stream builds its own `http.Client`, so the head
-   event subscription still follows them. Fix it in go-eth2-client (for
-   example, use the client from `WithHTTPClient` for events too), then
-   upgrade.
+   event subscription still follows them. We send API keys as
+   `Authorization: Bearer`, which Go drops on a redirect to an unrelated
+   host, but not to a subdomain or to `http://` on the same host; a custom
+   header such as `X-API-Key` would be kept on any redirect. Fix it in
+   go-eth2-client (for example, use the client from `WithHTTPClient` for
+   events too), then upgrade.
 
 ## Open questions
 

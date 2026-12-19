@@ -18,4 +18,4 @@ state-timeout: 2m # timeout for fetching one beacon state
 # as credentials: prefer LAUNCHPAD_BEACON_HEADER (comma-separated) from a
 # secret store over this file.
 beacon-header: []
-#  - "X-API-KEY: ..."
+#  - "Authorization: Bearer ..."

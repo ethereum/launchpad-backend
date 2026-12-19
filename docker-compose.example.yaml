@@ -21,7 +21,7 @@ services:
       LAUNCHPAD_BEACON_URL: ${BEACON_URL:?set BEACON_URL in .env}
       # Sent with every beacon node request. Uncomment it if your node needs
       # an API key.
-      # LAUNCHPAD_BEACON_HEADER: "X-API-KEY: ${RPC_API_KEY:?set RPC_API_KEY in .env}"
+      # LAUNCHPAD_BEACON_HEADER: "Authorization: Bearer ${RPC_API_KEY:?set RPC_API_KEY in .env}"
       LAUNCHPAD_LOG_LEVEL: info
     # A Mainnet index needs about 1-2 GB while a new one is being built.
     mem_limit: 3g

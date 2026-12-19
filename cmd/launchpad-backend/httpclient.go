@@ -12,10 +12,10 @@ var errCrossOriginRedirect = errors.New("refusing redirect to a different origin
 
 // newHTTPClient returns a client for the beacon and execution nodes.
 //
-// Go copies custom headers such as X-API-KEY onto redirected requests, even
-// to another host (it drops only Authorization and Cookie). Our headers carry
-// API keys, so the client follows redirects only within the original scheme
-// and host.
+// Go copies request headers onto redirected requests. It drops Authorization
+// and Cookie only when the new host is neither the original nor a subdomain
+// of it, and keeps them on a switch to http://. Our headers carry API keys,
+// so the client follows redirects only within the original scheme and host.
 //
 // The transport matches go-eth2-client's default.
 func newHTTPClient(dialTimeout time.Duration) *http.Client {
