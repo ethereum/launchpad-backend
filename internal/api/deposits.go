@@ -23,6 +23,19 @@ type Deposits interface {
 	DepositsBySender(ctx context.Context, from [20]byte, limit, offset int) ([]store.SenderDeposit, error)
 }
 
+// DepositChain is the chain and deposit contract the api serves. The deposit
+// index must be for the same ones.
+type DepositChain struct {
+	ChainID  uint64
+	Contract [20]byte
+}
+
+// ChainSource reports the api's DepositChain once it is known, e.g. after
+// the beacon node has answered.
+type ChainSource interface {
+	DepositChain() (DepositChain, bool)
+}
+
 // depositQueryTimeout bounds one request's deposit index queries, so an
 // unreachable database answers 503 promptly instead of hanging.
 const depositQueryTimeout = 5 * time.Second
@@ -87,7 +100,9 @@ func (s *Server) GetValidatorsByDepositor(ctx context.Context, req GetValidators
 }
 
 // depositsReady returns an unavailableError unless the deposit index can be
-// served: reachable, at this binary's schema, and fresh.
+// served: reachable, at this binary's schema, for the api's chain and deposit
+// contract, and fresh. The cursor is read on every request, so a database
+// that is swapped while the api runs is caught too.
 func (s *Server) depositsReady(ctx context.Context) error {
 	if err := s.deposits.CheckSchema(ctx); err != nil {
 		if errors.Is(err, store.ErrSchemaMismatch) {
@@ -101,6 +116,17 @@ func (s *Server) depositsReady(ctx context.Context) error {
 	}
 	if cur == nil {
 		return &unavailableError{msg: "deposit index not built yet"}
+	}
+	want, ok := s.chain.DepositChain()
+	if !ok {
+		return &unavailableError{msg: "deposit index network not known yet"}
+	}
+	if cur.ChainID != want.ChainID || cur.Contract != want.Contract {
+		return &unavailableError{
+			msg: "deposit index is for another chain or contract",
+			err: fmt.Errorf("index is for chain %d, contract %#x; beacon node is on chain %d, contract %#x",
+				cur.ChainID, cur.Contract, want.ChainID, want.Contract),
+		}
 	}
 	blockTime := time.Unix(clampInt64(cur.BlockTime), 0)
 	if lag := s.now().Sub(blockTime); lag > s.maxDepositLag {

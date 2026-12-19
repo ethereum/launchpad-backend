@@ -43,15 +43,26 @@ func (f *fakeDeposits) DepositsBySender(_ context.Context, from [20]byte, limit,
 	return all[offset:min(offset+limit, len(all))], nil
 }
 
+// testChain is the chain of the cursors below.
+var testChain = staticChain{ok: true, c: DepositChain{ChainID: 1, Contract: [20]byte{0xdd}}}
+
+// staticChain is a ChainSource with a fixed answer.
+type staticChain struct {
+	c  DepositChain
+	ok bool
+}
+
+func (s staticChain) DepositChain() (DepositChain, bool) { return s.c, s.ok }
+
 // freshCursor is a cursor whose block is a minute older than now.
 func freshCursor(now time.Time) *store.Cursor {
-	return &store.Cursor{ChainID: 1, BlockNumber: 100, BlockTime: uint64(now.Add(-time.Minute).Unix())} //nolint:gosec // test times are positive
+	return &store.Cursor{ChainID: 1, Contract: [20]byte{0xdd}, BlockNumber: 100, BlockTime: uint64(now.Add(-time.Minute).Unix())} //nolint:gosec // test times are positive
 }
 
 // newServer returns a Server on the wall clock with a fresh, empty deposit
 // index.
 func newServer() *Server {
-	return NewServer(&fakeDeposits{cursor: freshCursor(time.Now())}, 10*time.Minute)
+	return NewServer(&fakeDeposits{cursor: freshCursor(time.Now())}, testChain, 10*time.Minute)
 }
 
 // unknownPubkey is in the deposit index but not the beacon index.
@@ -93,7 +104,7 @@ func TestGetValidatorsByDepositor(t *testing.T) {
 
 func TestGetValidatorsByDepositorPaging(t *testing.T) {
 	d := testDeposits()
-	s := NewServer(d, 10*time.Minute)
+	s := NewServer(d, testChain, 10*time.Minute)
 	s.now = func() time.Time { return testNow }
 	h := newHandler(t, s, staticIndex{testIndex(t)})
 
@@ -139,17 +150,28 @@ func TestGetValidatorsByDepositorUnavailable(t *testing.T) {
 			d.cursor.BlockTime = uint64(testNow.Add(-11 * time.Minute).Unix()) //nolint:gosec // test times are positive
 		}, "deposit index is 11m0s behind"},
 		{"page read fails", func(d *fakeDeposits) { d.queryErr = dbErr }, "deposit index unavailable"},
+		{"another chain", func(d *fakeDeposits) { d.cursor.ChainID = 560048 }, "deposit index is for another chain or contract"},
+		{"another contract", func(d *fakeDeposits) { d.cursor.Contract = [20]byte{0xee} }, "deposit index is for another chain or contract"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			d := testDeposits()
 			tt.edit(d)
-			s := NewServer(d, 10*time.Minute)
+			s := NewServer(d, testChain, 10*time.Minute)
 			s.now = func() time.Time { return testNow }
 			code, env := do(t, newHandler(t, s, staticIndex{testIndex(t)}), "/api/v1/validator/eth1/"+testAddress)
 			if code != http.StatusServiceUnavailable || env.Status != "ERROR: "+tt.want || env.Data != nil {
 				t.Errorf("got %d %+v, want 503 %q", code, env, tt.want)
 			}
 		})
+	}
+}
+
+func TestGetValidatorsByDepositorChainUnknown(t *testing.T) {
+	s := NewServer(testDeposits(), staticChain{}, 10*time.Minute)
+	s.now = func() time.Time { return testNow }
+	code, env := do(t, newHandler(t, s, staticIndex{testIndex(t)}), "/api/v1/validator/eth1/"+testAddress)
+	if code != http.StatusServiceUnavailable || env.Status != "ERROR: deposit index network not known yet" {
+		t.Errorf("got %d %+v, want 503", code, env)
 	}
 }

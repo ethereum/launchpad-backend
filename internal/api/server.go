@@ -33,6 +33,7 @@ var ErrNotImplemented = errors.New("not implemented")
 // indexFrom. The index middleware has already answered 503 if there is none.
 type Server struct {
 	deposits      Deposits
+	chain         ChainSource
 	maxDepositLag time.Duration
 	now           func() time.Time
 }
@@ -40,9 +41,10 @@ type Server struct {
 var _ StrictServerInterface = (*Server)(nil)
 
 // NewServer returns a Server that reads the deposit index from deposits and
-// serves it while its cursor is within maxDepositLag of now.
-func NewServer(deposits Deposits, maxDepositLag time.Duration) *Server {
-	return &Server{deposits: deposits, maxDepositLag: maxDepositLag, now: time.Now}
+// serves it while it is for chain's network and its cursor is within
+// maxDepositLag of now.
+func NewServer(deposits Deposits, chain ChainSource, maxDepositLag time.Duration) *Server {
+	return &Server{deposits: deposits, chain: chain, maxDepositLag: maxDepositLag, now: time.Now}
 }
 
 // NewHandler returns the HTTP handler for the API.

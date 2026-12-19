@@ -15,6 +15,7 @@ import (
 
 	"github.com/ethereum/launchpad-backend/internal/api"
 	"github.com/ethereum/launchpad-backend/internal/beacon"
+	"github.com/ethereum/launchpad-backend/internal/network"
 	"github.com/ethereum/launchpad-backend/internal/store"
 )
 
@@ -31,6 +32,10 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
 	if !ok {
 		return errors.New("beacon client does not support states, events and spec")
 	}
+	nb, ok := client.(network.Beacon)
+	if !ok {
+		return errors.New("beacon client does not support deposit contract and genesis")
+	}
 	indexer := beacon.NewIndexer(bc, cfg.StateTimeout, log.With("component", "beacon"))
 
 	// Postgres serves only validator/eth1/{address}: start, and serve the
@@ -46,7 +51,10 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
 	}
 	cancel()
 
-	handler, err := api.NewHandler(api.NewServer(st, cfg.MaxDepositLag), indexer, log.With("component", "api"))
+	// The deposit index must be for the beacon node's chain and contract.
+	var chain chainHolder
+
+	handler, err := api.NewHandler(api.NewServer(st, &chain, cfg.MaxDepositLag), indexer, log.With("component", "api"))
 	if err != nil {
 		return err
 	}
@@ -58,6 +66,7 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
 
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return indexer.Run(ctx) })
+	g.Go(func() error { return watchChain(ctx, log.With("component", "chain"), nb, &chain, 5*time.Second) })
 	g.Go(func() error {
 		log.Info("listening", "addr", cfg.Listen)
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {

@@ -67,7 +67,7 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | Deposit gap and the double-deposit check | Designed, not started. |
 | Deposit indexer and Postgres | Done: `internal/store` (goose migrations, cursor, rewind, indexer lock), `internal/depositindexer` (backfill, follow, reorgs, branch checks), network presets, and Postgres in `docker-compose.example.yaml`. Run against a Mainnet archive node (reth); a full backfill takes a few hours. |
 | Deposit signature verification | Done: `internal/deposit`, blst. Tested on real Mainnet deposits, valid and invalid. |
-| Deposit-backed handler (`validator/eth1/{address}`) | Done: `internal/api/deposits.go`, with the schema and cursor freshness 503s. |
+| Deposit-backed handler (`validator/eth1/{address}`) | Done: `internal/api/deposits.go`, with the schema, chain and cursor freshness 503s. |
 | CI (GitHub Actions, golangci-lint) | Done: `.github/workflows/ci.yml` and `.golangci.yml`. Releases not started. |
 | Container image and ghcr releases | `Dockerfile` and `docker-compose.example.yaml` done and run against Mainnet. Release workflow and ghcr publishing not started. |
 | CORS, health checks, Prometheus metrics | Not started. |
@@ -573,7 +573,12 @@ The Top Up page calls this with the connected wallet's address and no
    `indexOperations`. Then read
    `deposit_cursor`, which could be cached briefly (it isn't yet). If there's no row, the
    schema version is wrong, or `block_ts` is older than the maximum lag,
-   return 503.
+   return 503. Also return 503 until the beacon node has reported its chain
+   ID and deposit contract (`/eth/v1/config/deposit_contract`, retried
+   every 5s), and while the cursor's `chain_id` or `contract_address`
+   differs from them. Otherwise an api pointed at another network's
+   database would serve that network's deposits. The check runs on every
+   request, so it also catches a database swapped while the api runs.
 2. **One page of pubkeys, with signature validity**, in one index-only scan
    of `deposits_sender_order_idx`:
 
@@ -686,7 +691,8 @@ error response, which is safe in both cases.
 - **`validator/eth1/{address}` must not silently drop recent deposits.** It
   returns **503** when the deposit cursor's block timestamp is older than a
   configurable maximum lag (e.g. 10 minutes). That includes the whole
-  initial backfill.
+  initial backfill. It also returns **503** while the index is for a
+  different chain or deposit contract than the beacon node's.
 
 ## Endpoint implementation notes
 
