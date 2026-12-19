@@ -10,6 +10,7 @@
 # Shared by all subcommands.
 log-level: info # debug, info, warn or error
 metrics-listen: ":9090" # Prometheus /metrics; keep it private. "" disables it
+pprof: false # also serve Go's profiles at /debug/pprof/ on metrics-listen
 
 # api
 listen: ":8080"

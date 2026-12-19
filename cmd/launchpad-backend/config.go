@@ -25,6 +25,7 @@ type commonConfig struct {
 	Config        string `mapstructure:"config"`
 	LogLevel      string `mapstructure:"log-level"`
 	MetricsListen string `mapstructure:"metrics-listen"`
+	Pprof         bool   `mapstructure:"pprof"`
 }
 
 // apiConfig holds the settings of the api subcommand.
@@ -197,6 +198,7 @@ func newRootCmd(api apiRunner, depositIndexer depositIndexerRunner) *cobra.Comma
 	pf.String("config", "", "path to a YAML config file (env "+envPrefix+"_CONFIG)")
 	pf.String("log-level", "info", "log level: debug, info, warn or error")
 	pf.String("metrics-listen", ":9090", "address for Prometheus /metrics, kept off the public network; empty disables it")
+	pf.Bool("pprof", false, "also serve Go's profiles at /debug/pprof/ on metrics-listen")
 
 	root.AddCommand(newAPICmd(api), newDepositIndexerCmd(depositIndexer), &cobra.Command{
 		Use:   "version",
@@ -312,6 +314,10 @@ func loadConfig(cmd *cobra.Command, dst any, common *commonConfig) (*slog.Logger
 		mapstructure.StringToSliceHookFunc(","),
 	))); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
+	}
+
+	if common.Pprof && common.MetricsListen == "" {
+		return nil, errors.New("pprof needs metrics-listen: profiles are only served there")
 	}
 
 	var level slog.Level

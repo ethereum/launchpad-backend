@@ -106,7 +106,7 @@ func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
 		return watchChain(ctx, log.With("component", "chain"), nb, cfg.Network, chain, 5*time.Second)
 	})
 	g.Go(func() error { return runGap(ctx, log.With("component", "gap"), cfg, chain, el, indexer, gaps, reg) })
-	g.Go(func() error { return serveMetrics(ctx, cfg.MetricsListen, reg, log) })
+	g.Go(func() error { return serveMetrics(ctx, cfg.MetricsListen, reg, cfg.Pprof, log) })
 	g.Go(func() error {
 		log.Info("listening", "addr", cfg.Listen)
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {

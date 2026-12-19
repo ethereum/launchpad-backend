@@ -60,7 +60,7 @@ func runDepositIndexer(ctx context.Context, log *slog.Logger, cfg depositIndexer
 	// reports its process metrics too.
 	reg := newRegistry()
 	g, gctx := errgroup.WithContext(ctx)
-	g.Go(func() error { return serveMetrics(gctx, cfg.MetricsListen, reg, log) })
+	g.Go(func() error { return serveMetrics(gctx, cfg.MetricsListen, reg, cfg.Pprof, log) })
 	g.Go(func() error {
 		log.Info("waiting for the indexer lock")
 		w, err := st.LockIndexer(gctx, cfg.SessionTimeout)

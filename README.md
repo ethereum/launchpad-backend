@@ -21,7 +21,7 @@ Settings come from flags, `LAUNCHPAD_*` environment variables or a YAML file
 (`--config`); see [config.example.yaml](config.example.yaml). The API is
 described in [openapi.yaml](openapi.yaml). The api serves `/healthz` and
 `/readyz`, and both modes serve Prometheus metrics on `:9090`
-(`--metrics-listen`).
+(`--metrics-listen`), plus Go's profiles at `/debug/pprof/` with `--pprof`.
 
 ### Docker
 

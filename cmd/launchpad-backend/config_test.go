@@ -113,6 +113,7 @@ func TestConfigErrors(t *testing.T) {
 		{"zero state timeout", []string{"--state-timeout", "0s"}, nil, "state-timeout must be positive"},
 		{"negative state timeout in file", []string{"--config", writeConfig(t, "state-timeout: -1m\n")}, nil, "state-timeout must be positive"},
 		{"bad log level in env", nil, map[string]string{"LAUNCHPAD_LOG_LEVEL": "loud"}, "log-level"},
+		{"pprof without metrics", []string{"--pprof", "--metrics-listen", ""}, nil, "pprof needs metrics-listen"},
 		{"unknown flag", []string{"--nope"}, nil, "unknown flag"},
 		{"no database", nil, map[string]string{"LAUNCHPAD_DATABASE_URL": ""}, "database-url is required"},
 		{"no connections", []string{"--database-max-conns", "0"}, nil, "database-max-conns must be at least 1"},
