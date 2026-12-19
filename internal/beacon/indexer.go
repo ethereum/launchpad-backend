@@ -43,6 +43,9 @@ type Indexer struct {
 
 	// latestHead is the most recent head event not yet indexed.
 	latestHead atomic.Pointer[apiv1.HeadEvent]
+	// headsHandled counts the head events update has finished with,
+	// whatever the outcome. Tests wait on it instead of sleeping.
+	headsHandled atomic.Uint64
 	// wake has capacity 1. A send that would block is dropped, because a
 	// wake-up is already pending and will pick up latestHead.
 	wake chan struct{}
@@ -201,6 +204,7 @@ func (i *Indexer) update(ctx context.Context) {
 	var t target
 	switch ev := i.latestHead.Swap(nil); {
 	case ev != nil:
+		defer i.headsHandled.Add(1)
 		t = target{root: ev.State, slot: ev.Slot, optimistic: ev.ExecutionOptimistic}
 		if cur != nil && cur.StateRoot == t.root {
 			// Same state, but the beacon node may have finished (or

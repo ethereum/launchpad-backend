@@ -145,6 +145,15 @@ func start(t *testing.T, f *fakeClient) *Indexer {
 	return idx
 }
 
+// sendAndWait sends a head and waits until the indexer has finished with
+// it, whatever the outcome.
+func sendAndWait(t *testing.T, idx *Indexer, f *fakeClient, slot byte) {
+	t.Helper()
+	n := idx.headsHandled.Load()
+	f.sendHead(slot)
+	waitFor(t, fmt.Sprintf("head %d handled", slot), func() bool { return idx.headsHandled.Load() > n })
+}
+
 func slotIs(idx *Indexer, slot phase0.Slot) func() bool {
 	return func() bool { c := idx.Current(); return c != nil && c.Slot == slot }
 }
@@ -183,8 +192,10 @@ func TestRejectsWrongOrMissingStates(t *testing.T) {
 			f.mu.Lock()
 			tt.set(f, true)
 			f.mu.Unlock()
-			f.sendHead(7)
-			waitFor(t, "rejected fetch", func() bool { return len(f.requests()) == 2 })
+			sendAndWait(t, idx, f, 7)
+			if got := idx.Current().Slot; got != 1 {
+				t.Errorf("slot %d after a rejected state, want 1", got)
+			}
 
 			f.mu.Lock()
 			tt.set(f, false)
@@ -225,7 +236,9 @@ func TestSkipsAlreadyIndexedRoot(t *testing.T) {
 	waitFor(t, "slot 7", slotIs(idx, 7))
 	n := len(f.requests())
 
-	f.sendHead(7)
+	// Let the repeat be handled on its own: sent together with 8, it
+	// would be coalesced away and the test would pass without the check.
+	sendAndWait(t, idx, f, 7)
 	f.sendHead(8)
 	waitFor(t, "slot 8", slotIs(idx, 8))
 	if got := f.requests()[n:]; len(got) != 1 {
@@ -241,9 +254,10 @@ func TestKeepsPreviousIndexOnFailure(t *testing.T) {
 	f.mu.Lock()
 	f.fail = true
 	f.mu.Unlock()
-	f.sendHead(9)
-	waitFor(t, "failed fetch", func() bool { return len(f.requests()) == 2 })
-	time.Sleep(10 * time.Millisecond)
+	sendAndWait(t, idx, f, 9)
+	if n := len(f.requests()); n != 2 {
+		t.Errorf("%d state requests, want 2", n)
+	}
 	if got := idx.Current().Slot; got != 1 {
 		t.Errorf("slot %d after failed fetch, want 1", got)
 	}
