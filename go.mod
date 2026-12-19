@@ -92,3 +92,8 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/cenkalti/backoff.v1 v1.1.0 // indirect
 )
+
+// Reads a beacon state's response into one buffer instead of growing one,
+// which more than halves the memory allocated to read each state. Remove this once
+// https://github.com/attestantio/go-eth2-client/pull/385 is released.
+replace github.com/attestantio/go-eth2-client => github.com/jshufro/go-eth2-client v0.0.0-20261219214522-0ef693febe6b
