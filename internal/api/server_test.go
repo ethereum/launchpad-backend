@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -249,5 +250,29 @@ func TestRequestValidation(t *testing.T) {
 				t.Errorf("message is not one short line: %q", env.Status)
 			}
 		})
+	}
+}
+
+// failing answers every GetValidators call with an unexpected error.
+type failing struct{ *Server }
+
+func (failing) GetValidators(context.Context, GetValidatorsRequestObject) (GetValidatorsResponseObject, error) {
+	return nil, errors.New("boom")
+}
+
+func TestUnexpectedErrorLogsRouteNotPath(t *testing.T) {
+	var logs strings.Builder
+	h, err := NewHandler(failing{newServer()}, staticIndex{testIndex(t)}, slog.New(slog.NewTextHandler(&logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := do(t, h, "/api/v1/validator/"+testPubkey); code != http.StatusInternalServerError {
+		t.Fatalf("status %d, want 500", code)
+	}
+	if !strings.Contains(logs.String(), "route=/api/v1/validator/{indexOrPubkey}") {
+		t.Errorf("log has no route pattern: %s", logs.String())
+	}
+	if strings.Contains(logs.String(), strings.TrimPrefix(testPubkey, "0x")) {
+		t.Errorf("log has the pubkey: %s", logs.String())
 	}
 }

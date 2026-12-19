@@ -68,6 +68,17 @@ func NewServer(cfg Config) *Server {
 	}
 }
 
+// routePattern is the chi route pattern r matched, e.g.
+// /api/v1/validator/{indexOrPubkey}, or "unknown".
+func routePattern(r *http.Request) string {
+	if rc := chi.RouteContext(r.Context()); rc != nil {
+		if p := rc.RoutePattern(); p != "" {
+			return p
+		}
+	}
+	return "unknown"
+}
+
 // NewHandler returns the HTTP handler for the API.
 //
 // Requests are validated against the embedded OpenAPI spec (patterns,
@@ -128,7 +139,9 @@ func NewHandler(s StrictServerInterface, index IndexSource, log *slog.Logger) (h
 				writeError(w, http.StatusServiceUnavailable, unavailable.msg)
 				return
 			}
-			log.Error("handler error", "path", r.URL.Path, "err", err)
+			// The route pattern, never the path: paths hold wallet
+			// addresses and pubkeys.
+			log.Error("handler error", "route", routePattern(r), "err", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
 		},
 	})
