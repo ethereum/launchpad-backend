@@ -306,7 +306,7 @@ func loadConfig(cmd *cobra.Command, dst any, common *commonConfig) (*slog.Logger
 		}
 	}
 	if err := v.Unmarshal(dst, viper.DecodeHook(mapstructure.ComposeDecodeHookFunc(
-		rejectUnitlessDurations,
+		requireDurationStrings,
 		// Viper's defaults, which a custom hook replaces.
 		mapstructure.StringToTimeDurationHookFunc(),
 		mapstructure.StringToSliceHookFunc(","),
@@ -325,18 +325,13 @@ func loadConfig(cmd *cobra.Command, dst any, common *commonConfig) (*slog.Logger
 	return log, nil
 }
 
-// rejectUnitlessDurations refuses a bare number for a duration. YAML reads
-// `state-timeout: 30` as an integer, which would otherwise decode as 30
-// nanoseconds; flags and environment variables already require a unit.
-func rejectUnitlessDurations(from, to reflect.Type, data any) (any, error) {
-	if to != reflect.TypeFor[time.Duration]() {
+// requireDurationStrings accepts a duration only as a string with a unit,
+// like 30s. Viper decodes loosely, so YAML's `state-timeout: 30` would
+// otherwise be 30 nanoseconds and `state-timeout: true` 1 nanosecond.
+// Flags and environment variables always arrive as strings.
+func requireDurationStrings(from, to reflect.Type, data any) (any, error) {
+	if to != reflect.TypeFor[time.Duration]() || from.Kind() == reflect.String {
 		return data, nil
 	}
-	switch from.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
-		reflect.Float32, reflect.Float64:
-		return nil, fmt.Errorf("duration %v has no unit: write it like 30s or 2m", data)
-	}
-	return data, nil
+	return nil, fmt.Errorf("duration %v (%s) is not a string with a unit: write it like 30s or 2m", data, from)
 }

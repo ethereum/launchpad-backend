@@ -105,8 +105,10 @@ func TestConfigErrors(t *testing.T) {
 	}{
 		{"missing file", []string{"--config", filepath.Join(t.TempDir(), "nope.yaml")}, nil, "read config file"},
 		{"bad duration in file", []string{"--config", writeConfig(t, "state-timeout: soon\n")}, nil, "parse config"},
-		{"unitless duration in file", []string{"--config", writeConfig(t, "state-timeout: 30\n")}, nil, "has no unit"},
-		{"unitless float duration in file", []string{"--config", writeConfig(t, "max-gap-age: 1.5\n")}, nil, "has no unit"},
+		{"unitless duration in file", []string{"--config", writeConfig(t, "state-timeout: 30\n")}, nil, "not a string with a unit"},
+		{"unitless float duration in file", []string{"--config", writeConfig(t, "max-gap-age: 1.5\n")}, nil, "not a string with a unit"},
+		{"bool duration in file", []string{"--config", writeConfig(t, "state-timeout: true\n")}, nil, "not a string with a unit"},
+		{"list duration in file", []string{"--config", writeConfig(t, "state-timeout: [30s]\n")}, nil, "not a string with a unit"},
 		{"unitless duration in env", nil, map[string]string{"LAUNCHPAD_STATE_TIMEOUT": "30"}, "parse config"},
 		{"zero state timeout", []string{"--state-timeout", "0s"}, nil, "state-timeout must be positive"},
 		{"negative state timeout in file", []string{"--config", writeConfig(t, "state-timeout: -1m\n")}, nil, "state-timeout must be positive"},
