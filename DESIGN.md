@@ -828,6 +828,23 @@ Suggested alerts:
 - `launchpad_deposit_cursor_age_seconds` above `max-deposit-lag`
 - a rising rate of 5xx or 503 responses on `getValidatorDeposits`
 
+### Profiling
+
+With `pprof` set, the metrics listener also serves Go's profiles at
+`/debug/pprof/`, so they are never public either. It serves the named
+profiles (`heap`, `allocs`, `goroutine` and so on), a CPU `profile` and a
+`trace`, but not `cmdline`, which could show a credential passed as a flag.
+`pprof` is off by default: profiles expose internals, and a CPU profile or
+trace costs CPU while it runs. It refuses to start without `metrics-listen`.
+
+```sh
+go tool pprof -http :8000 http://127.0.0.1:9090/debug/pprof/heap
+```
+
+The api's memory peaks while a new index is built next to the old one, so
+take a heap profile during a rebuild (`launchpad_beacon_index_build_seconds`
+shows how long one takes).
+
 ## Configuration
 
 `cmd/launchpad-backend/config.go`. Each setting is a flag, a `LAUNCHPAD_*`
@@ -854,6 +871,7 @@ Decided. Every setting below is implemented (**Existing**).
 | `log-level` | both | `info` | **Existing.** |
 | `network` | both | — (required unless `beacon-url` is set) | **Existing.** `mainnet` or `hoodi`. Selects the presets in [Source](#source). No default, so a deployment can't silently run against the wrong network. For `api`, optional: it reads the deposit contract from the beacon node, and refuses to start if `network` is set and disagrees. |
 | `metrics-listen` | both | `:9090` | **Existing.** Prometheus `/metrics` address (see [Metrics](#metrics)). Keep it off the public network. Empty disables it. |
+| `pprof` | both | `false` | **Existing.** Also serve Go's profiles at `/debug/pprof/` on `metrics-listen` (see [Profiling](#profiling)). |
 | `database-url` | both | — (required) | **Existing.** Postgres URL, e.g. `postgres://user:pass@host:5432/launchpad?sslmode=require`. Each mode uses its own database user: read-write for `deposit-indexer`, read-only for `api`. |
 | `database-max-conns` | both | `4` for `deposit-indexer`, `2` for `api` | **Existing.** Most connections in the mode's Postgres pool, so a small Postgres isn't overrun. Overrides `pool_max_conns` in `database-url`. The indexer needs at least 2: its lock holds one for the whole run, and migrating and committing need another. Budget across every process on the instance: production runs both networks' indexers and apis on one DigitalOcean `db-s-1vcpu-1gb` cluster, which allows only about 22 user connections, so the sum of `database-max-conns` over all processes, plus room for `psql`, must stay under that. Connect directly, never through a transaction-mode pooler such as DO's PgBouncer pools: the indexer's advisory locks are session-level. |
 | `listen` | api | `:8080` | **Existing.** |
