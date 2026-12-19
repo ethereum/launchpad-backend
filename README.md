@@ -22,7 +22,8 @@ described in [openapi.yaml](openapi.yaml).
 
 ```sh
 cp docker-compose.example.yaml docker-compose.yaml
-# put BEACON_URL (and RPC_API_KEY, if your node needs one) in .env
+# put BEACON_URL in .env; if your node needs an API key, put RPC_API_KEY
+# there too and uncomment LAUNCHPAD_BEACON_HEADER in docker-compose.yaml
 docker compose up --build
 ```
 

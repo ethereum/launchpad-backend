@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+	"golang.org/x/net/http/httpguts"
 )
 
 // envPrefix prefixes the environment variable for every setting:
@@ -46,7 +47,7 @@ func parseHeaders(pairs []string) (map[string]string, error) {
 	for i, pair := range pairs {
 		name, value, ok := strings.Cut(pair, ":")
 		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
-		if !ok || name == "" || strings.ContainsAny(name, " \t") || value == "" {
+		if !ok || !httpguts.ValidHeaderFieldName(name) || value == "" || !httpguts.ValidHeaderFieldValue(value) {
 			return nil, fmt.Errorf("beacon-header %d: want \"Name: value\" with a non-empty name and value", i+1)
 		}
 		headers[name] = value

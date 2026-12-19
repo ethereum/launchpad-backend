@@ -916,6 +916,13 @@ Suggested order, one commit (or PR) each:
 8. **End-to-end check on Hoodi.** Compare our responses with beaconcha.in's
    for a sample of addresses and pubkeys. Then point a Launchpad build at us
    with `REACT_APP_LAUNCHPAD_API_URL`.
+9. **Head events follow redirects with our headers.** Beacon and execution
+   requests use a client that refuses redirects to another scheme or host,
+   because Go copies custom headers such as `X-API-KEY` onto redirects.
+   go-eth2-client's event stream builds its own `http.Client`, so the head
+   event subscription still follows them. Fix it in go-eth2-client (for
+   example, use the client from `WithHTTPClient` for events too), then
+   upgrade.
 
 ## Open questions
 

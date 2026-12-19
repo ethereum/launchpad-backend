@@ -147,7 +147,7 @@ func TestBeaconHeaders(t *testing.T) {
 }
 
 func TestBadBeaconHeaderIsNotEchoed(t *testing.T) {
-	for _, h := range []string{"no-colon-secret", ": secret", "X-API-KEY:", "Bad Name: secret"} {
+	for _, h := range []string{"no-colon-secret", ": secret", "X-API-KEY:", "Bad Name: secret", "X(Key): secret", "X-API-KEY: sec\x00ret", "X-API-KEY: sec\x7fret"} {
 		_, err := loadAPIConfig(t, "--beacon-header", h)
 		if err == nil || !strings.Contains(err.Error(), "beacon-header 1") {
 			t.Errorf("%q: error %v, want a beacon-header error", h, err)
