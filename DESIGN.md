@@ -824,7 +824,9 @@ Suggested alerts:
 `cmd/launchpad-backend/config.go`. Each setting is a flag, a `LAUNCHPAD_*`
 environment variable and a key in the YAML file named by `--config`. That is
 also the order of priority, falling back to defaults.
-[`config.example.yaml`](config.example.yaml) lists every key.
+[`config.example.yaml`](config.example.yaml) lists every key. Durations
+need a unit (`30s`, `2m`) in every source and must be positive: YAML reads a
+bare `30` as an integer, which would otherwise mean 30 nanoseconds.
 
 To add a setting: add a flag on the subcommand (or a persistent flag on root
 if it's shared), add a field with a matching `mapstructure` tag to the

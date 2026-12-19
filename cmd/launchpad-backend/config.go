@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"reflect"
 	"strings"
 	"time"
 
+	"github.com/go-viper/mapstructure/v2"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"golang.org/x/net/http/httpguts"
@@ -60,6 +62,9 @@ func (c apiConfig) beaconHeaders() (map[string]string, error) {
 
 // validate checks the settings that have no usable default.
 func (c apiConfig) validate() error {
+	if c.StateTimeout <= 0 {
+		return errors.New("state-timeout must be positive")
+	}
 	if c.DatabaseURL == "" {
 		return errors.New("database-url is required")
 	}
@@ -300,7 +305,12 @@ func loadConfig(cmd *cobra.Command, dst any, common *commonConfig) (*slog.Logger
 			return nil, fmt.Errorf("read config file: %w", err)
 		}
 	}
-	if err := v.Unmarshal(dst); err != nil {
+	if err := v.Unmarshal(dst, viper.DecodeHook(mapstructure.ComposeDecodeHookFunc(
+		rejectUnitlessDurations,
+		// Viper's defaults, which a custom hook replaces.
+		mapstructure.StringToTimeDurationHookFunc(),
+		mapstructure.StringToSliceHookFunc(","),
+	))); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 
@@ -313,4 +323,20 @@ func loadConfig(cmd *cobra.Command, dst any, common *commonConfig) (*slog.Logger
 		log.Info("loaded config file", "path", common.Config)
 	}
 	return log, nil
+}
+
+// rejectUnitlessDurations refuses a bare number for a duration. YAML reads
+// `state-timeout: 30` as an integer, which would otherwise decode as 30
+// nanoseconds; flags and environment variables already require a unit.
+func rejectUnitlessDurations(from, to reflect.Type, data any) (any, error) {
+	if to != reflect.TypeFor[time.Duration]() {
+		return data, nil
+	}
+	switch from.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return nil, fmt.Errorf("duration %v has no unit: write it like 30s or 2m", data)
+	}
+	return data, nil
 }
