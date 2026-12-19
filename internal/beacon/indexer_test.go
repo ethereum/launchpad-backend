@@ -232,8 +232,13 @@ func TestCoalescesHeadsDuringFetch(t *testing.T) {
 func TestSkipsAlreadyIndexedRoot(t *testing.T) {
 	f := &fakeClient{}
 	idx := start(t, f)
-	f.sendHead(7)
-	waitFor(t, "slot 7", slotIs(idx, 7))
+	// sendAndWait, not waitFor on the slot: the slot is published before
+	// headsHandled goes up, and that late increment would end the repeat's
+	// sendAndWait early.
+	sendAndWait(t, idx, f, 7)
+	if !slotIs(idx, 7)() {
+		t.Fatalf("slot %d, want 7", idx.Current().Slot)
+	}
 	n := len(f.requests())
 
 	// Let the repeat be handled on its own: sent together with 8, it
