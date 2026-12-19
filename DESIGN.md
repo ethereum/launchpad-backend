@@ -745,7 +745,10 @@ beside the API:
   (`SLOT_DURATION_MS`, else `SECONDS_PER_SLOT`) is still fatal.
 - **Built:** `internal/api/health.go`, mounted beside the API router. The
   body is `{"ready": bool, "reason": "..."}`. An index is optimistic when
-  its head event said so, or the state response's metadata does.
+  its head event said so, or the state response's metadata does. A later
+  head event for the same state root with a different flag (the payload
+  was verified) republishes a copy of the index with the new flag, without
+  fetching the state again, so `/readyz` doesn't wait for the next block.
 
 ## Metrics
 

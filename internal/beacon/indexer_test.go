@@ -228,6 +228,33 @@ func TestRetriesUntilBeaconNodeIsUp(t *testing.T) {
 	waitFor(t, "first index", func() bool { return idx.Current() != nil })
 }
 
+func TestOptimisticStatusChangeOnSameRoot(t *testing.T) {
+	f := &fakeClient{optimistic: true}
+	idx := start(t, f)
+	f.sendHead(7)
+	waitFor(t, "slot 7", slotIs(idx, 7))
+	first := idx.Current()
+	if !first.Optimistic {
+		t.Fatal("state from an optimistic head not marked optimistic")
+	}
+	n := len(f.requests())
+
+	f.mu.Lock()
+	f.optimistic = false
+	f.mu.Unlock()
+	f.sendHead(7)
+	waitFor(t, "no longer optimistic", func() bool { return !idx.Current().Optimistic })
+	if got := idx.Current(); got == first || got.Slot != 7 {
+		t.Errorf("index %p slot %d, want a new index for slot 7", got, got.Slot)
+	}
+	if !first.Optimistic {
+		t.Error("the published index was changed")
+	}
+	if got := f.requests()[n:]; len(got) != 0 {
+		t.Errorf("re-fetched the state: %v", got)
+	}
+}
+
 func TestMarksOptimisticStates(t *testing.T) {
 	f := &fakeClient{}
 	idx := start(t, f)

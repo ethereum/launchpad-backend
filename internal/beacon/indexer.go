@@ -165,6 +165,16 @@ func (i *Indexer) update(ctx context.Context) {
 		optimistic = ev.ExecutionOptimistic
 		stateID = stateRoot.String()
 		if cur != nil && cur.StateRoot == stateRoot {
+			// Same state, but the beacon node may have finished (or
+			// undone) validating its execution payload. Publish a copy with
+			// the new flag: a published Index is never changed, and the
+			// copy shares its read-only contents.
+			if cur.Optimistic != optimistic {
+				next := *cur
+				next.Optimistic = optimistic
+				i.current.Store(&next)
+				i.log.Info("beacon state optimistic status changed", "slot", next.Slot, "optimistic", optimistic)
+			}
 			return
 		}
 	} else if cur != nil {
