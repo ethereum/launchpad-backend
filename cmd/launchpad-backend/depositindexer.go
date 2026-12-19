@@ -49,7 +49,7 @@ func runDepositIndexer(ctx context.Context, log *slog.Logger, cfg depositIndexer
 		return err
 	}
 
-	el, err := depositindexer.DialRPC(ctx, cfg.ExecutionURL, headers)
+	el, err := depositindexer.DialRPC(ctx, cfg.ExecutionURL, headers, newHTTPClient(30*time.Second))
 	if err != nil {
 		return err
 	}

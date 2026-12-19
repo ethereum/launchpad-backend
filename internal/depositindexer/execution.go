@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -53,9 +54,12 @@ type RPC struct {
 }
 
 // DialRPC connects to an execution node. headers are sent with every
-// request, e.g. an API key.
-func DialRPC(ctx context.Context, url string, headers map[string]string) (*RPC, error) {
-	opts := make([]rpc.ClientOption, 0, len(headers))
+// request, e.g. an API key. client, if not nil, makes the HTTP requests.
+func DialRPC(ctx context.Context, url string, headers map[string]string, client *http.Client) (*RPC, error) {
+	opts := make([]rpc.ClientOption, 0, len(headers)+1)
+	if client != nil {
+		opts = append(opts, rpc.WithHTTPClient(client))
+	}
 	for k, v := range headers {
 		opts = append(opts, rpc.WithHeader(k, v))
 	}
