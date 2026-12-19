@@ -112,6 +112,7 @@ Each decision has its reason. Raise a question before changing one.
 |---|---|
 | Match beaconcha.in's API exactly (paths, `{status, data}` envelope, field names) | The frontend then only needs its base URL changed. A cleaner API would mean edits in about six frontend files. |
 | Always return arrays for list endpoints, even for one result | beaconcha.in returns a bare object for a single result. Every frontend caller accepts an array. |
+| Batch endpoints take at most 100 items, including the double-deposit check | It matches beaconcha.in's limit, so the Launchpad behaves as it does today: a deposit file with more than 100 keys already gets "check unavailable". Raise `maxItems` in the spec if that is ever needed; batching in the frontend is the alternative. |
 | Unknown keys and addresses give `200` with `data: []`, never `404` | Top Up treats an empty array as "deposited but not on the beacon chain yet". |
 | Pass beacon-API validator statuses through (`active_ongoing`, `exited_slashed`, …) | beaconcha.in's `active_online`/`active_offline` need attestation-liveness tracking, which we don't do. The frontend handles both sets, apart from the Top Up bug fixed in the PR above. |
 | Postgres holds **only** the deposit-log index (sender → pubkeys) | That is the only data a beacon node can't serve: the transaction sender is not in consensus state. Everything else can be rebuilt from the beacon node at any time. |
@@ -142,8 +143,10 @@ conventions in its `info.description` apply everywhere. In brief:
 
 - Every response, success or error, is JSON. Success is
   `{"status":"OK","data":…}`. An error is `{"status":"ERROR: <message>","data":null}`.
-- Pubkeys, addresses and credentials are accepted with or without `0x`, in
-  any case. They are always returned `0x`-prefixed and lowercase.
+- Pubkeys, addresses and credentials are accepted with or without `0x`, with
+  hex digits in any case. The prefix itself must be lowercase: `0X` is
+  rejected with `400`. Nothing the frontend sends uses it, and Ethereum
+  tooling writes `0x`. They are always returned `0x`-prefixed and lowercase.
 - Balances are in gwei, as JSON integers. Total stake is in wei, as a JSON
   number. APR is a fraction.
 - `FAR_FUTURE_EPOCH` (2^64−1 in consensus) is serialized as
@@ -994,10 +997,6 @@ Suggested order, one commit (or PR) each:
 - **arm64 images.** Publish `linux/arm64` too? It needs native arm64 runners,
   because cgo makes emulated builds slow.
 
-- **Large deposit files.** The frontend sends every pubkey in an uploaded
-  deposit file in one deposits request, but the spec caps it at 100. Do we
-  raise the cap, or change the frontend to send batches of 100? Today the
-  frontend shows "check unavailable" for files over 100 keys.
 - **Unknown YAML keys** are ignored silently, because one file can serve
   both modes. Should typos be caught somehow?
 - **Beacon index staleness threshold.** How many slots behind the wall clock
