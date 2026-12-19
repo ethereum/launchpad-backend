@@ -924,7 +924,9 @@ Both are built.
 ### CI (`.github/workflows/ci.yml`)
 
 Runs on every pull request and on pushes to `main`. Every job must pass
-before merging. CI checks:
+before merging. Jobs run on self-hosted runners, which must provide Docker
+(for the `test` job's Postgres service container and the image builds) and a
+C compiler. CI checks:
 
 | Job | Checks |
 |---|---|
@@ -936,7 +938,7 @@ before merging. CI checks:
 | image | Builds the container image without pushing, to catch Dockerfile breakage. |
 
 - **Go version:** from `go.mod` (`actions/setup-go` with `go-version-file`).
-- **cgo:** the BLS library needs it; the Ubuntu runners have a C compiler.
+- **cgo:** the BLS library needs it, so the runners need a C compiler.
 - **Hardening:** pin third-party actions to commit SHAs, and give workflows
   the least `permissions` they need (`contents: read` for CI).
 - **CodeQL** runs through GitHub's default setup (Code Security, enabled in
