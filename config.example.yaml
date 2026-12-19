@@ -14,3 +14,8 @@ log-level: info # debug, info, warn or error
 listen: ":8080"
 beacon-url: http://localhost:5052
 state-timeout: 2m # timeout for fetching one beacon state
+# Extra headers for beacon node requests, e.g. an API key. Treat the values
+# as credentials: prefer LAUNCHPAD_BEACON_HEADER (comma-separated) from a
+# secret store over this file.
+beacon-header: []
+#  - "Authorization: Bearer ..."

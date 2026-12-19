@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+	"golang.org/x/net/http/httpguts"
 )
 
 // envPrefix prefixes the environment variable for every setting:
@@ -29,6 +30,29 @@ type apiConfig struct {
 	Listen       string        `mapstructure:"listen"`
 	BeaconURL    string        `mapstructure:"beacon-url"`
 	StateTimeout time.Duration `mapstructure:"state-timeout"`
+	// BeaconHeaders are extra "Name: value" headers sent to the beacon
+	// node, e.g. an API key. Treat the values as credentials: never log them.
+	BeaconHeaders []string `mapstructure:"beacon-header"`
+}
+
+// beaconHeaders parses BeaconHeaders into a header map.
+func (c apiConfig) beaconHeaders() (map[string]string, error) {
+	return parseHeaders(c.BeaconHeaders)
+}
+
+// parseHeaders parses "Name: value" pairs. Errors name the position but
+// never quote the input, which may hold a credential.
+func parseHeaders(pairs []string) (map[string]string, error) {
+	headers := make(map[string]string, len(pairs))
+	for i, pair := range pairs {
+		name, value, ok := strings.Cut(pair, ":")
+		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
+		if !ok || !httpguts.ValidHeaderFieldName(name) || value == "" || !httpguts.ValidHeaderFieldValue(value) {
+			return nil, fmt.Errorf("beacon-header %d: want \"Name: value\" with a non-empty name and value", i+1)
+		}
+		headers[name] = value
+	}
+	return headers, nil
 }
 
 // depositIndexerConfig holds the settings of the deposit-indexer subcommand.
@@ -67,6 +91,9 @@ func newAPICmd(run apiRunner) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if _, err := cfg.beaconHeaders(); err != nil {
+				return err
+			}
 			return run(cmd.Context(), log, cfg)
 		},
 	}
@@ -74,6 +101,7 @@ func newAPICmd(run apiRunner) *cobra.Command {
 	f.String("listen", ":8080", "HTTP listen address")
 	f.String("beacon-url", "http://localhost:5052", "beacon node REST API URL")
 	f.Duration("state-timeout", 2*time.Minute, "timeout for fetching one beacon state")
+	f.StringArray("beacon-header", nil, `extra header for beacon node requests, "Name: value"; repeatable (env: comma-separated)`)
 	return cmd
 }
 

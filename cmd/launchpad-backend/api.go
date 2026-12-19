@@ -17,8 +17,17 @@ import (
 )
 
 func runAPI(ctx context.Context, log *slog.Logger, cfg apiConfig) error {
+	headers, err := cfg.beaconHeaders()
+	if err != nil {
+		return err
+	}
 	client, err := eth2http.New(ctx,
 		eth2http.WithAddress(cfg.BeaconURL),
+		eth2http.WithExtraHeaders(headers),
+		// The head event stream doesn't use this client, so it still follows
+		// redirects to other hosts with the headers: see Remaining work in
+		// DESIGN.md.
+		eth2http.WithHTTPClient(newHTTPClient(cfg.StateTimeout)),
 		eth2http.WithTimeout(cfg.StateTimeout),
 		eth2http.WithLogLevel(zerolog.WarnLevel),
 	)

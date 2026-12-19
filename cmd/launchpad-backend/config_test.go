@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -106,5 +107,54 @@ func TestConfigErrors(t *testing.T) {
 				t.Errorf("error %v, want it to mention %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestBeaconHeaders(t *testing.T) {
+	want := map[string]string{"X-API-KEY": "secret", "X-Other": "a:b"}
+	check := func(t *testing.T, cfg apiConfig, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := cfg.beaconHeaders()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("headers %v, want %v", got, want)
+		}
+	}
+	t.Run("flags", func(t *testing.T) {
+		cfg, err := loadAPIConfig(t, "--beacon-header", "X-API-KEY: secret", "--beacon-header", "X-Other:a:b")
+		check(t, cfg, err)
+	})
+	t.Run("env", func(t *testing.T) {
+		t.Setenv("LAUNCHPAD_BEACON_HEADER", "X-API-KEY: secret,X-Other: a:b")
+		cfg, err := loadAPIConfig(t)
+		check(t, cfg, err)
+	})
+	t.Run("file", func(t *testing.T) {
+		cfg, err := loadAPIConfig(t, "--config", writeConfig(t, "beacon-header:\n  - \"X-API-KEY: secret\"\n  - \"X-Other: a:b\"\n"))
+		check(t, cfg, err)
+	})
+	t.Run("none", func(t *testing.T) {
+		cfg, err := loadAPIConfig(t)
+		if err != nil || len(cfg.BeaconHeaders) != 0 {
+			t.Errorf("default headers %v, err %v", cfg.BeaconHeaders, err)
+		}
+	})
+}
+
+func TestBadBeaconHeaderIsNotEchoed(t *testing.T) {
+	for _, h := range []string{"no-colon-secret", ": secret", "X-API-KEY:", "Bad Name: secret", "X(Key): secret", "X-API-KEY: sec\x00ret", "X-API-KEY: sec\x7fret"} {
+		_, err := loadAPIConfig(t, "--beacon-header", h)
+		if err == nil || !strings.Contains(err.Error(), "beacon-header 1") {
+			t.Errorf("%q: error %v, want a beacon-header error", h, err)
+			continue
+		}
+		if strings.Contains(err.Error(), "secret") {
+			t.Errorf("%q: error echoes the value: %v", h, err)
+		}
 	}
 }
