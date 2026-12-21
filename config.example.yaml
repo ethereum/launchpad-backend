@@ -54,7 +54,7 @@ execution-url: "" # execution node JSON-RPC URL (required)
 # Like beacon-header. The execution client refuses cross-origin redirects,
 # so any header name is safe here.
 execution-header: []
-#  - "X-API-Key: ..."
+#  - "Authorization: Basic ..." # base64 of "launchpad_backend:<key>" for eRPC
 execution-timeout: 30s # longest one execution node call (or batch) may take
 confirmations: 12 # blocks to stay behind the execution head
 rewind: 64 # blocks to delete and re-index after a reorg
