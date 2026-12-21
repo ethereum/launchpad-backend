@@ -64,7 +64,7 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | Beacon state follower (fetch on head, coalesce, RCU swap) | Done. |
 | Beacon index contents and status computation | Done, including the deposit-gap fields (coverage hash, pending deposit and builder pubkeys, optimistic flag). The coverage hash was checked live on Mainnet (Fulu: the payload header's `block_hash`) and Hoodi (Gloas: `latest_block_hash`, which equals the next bid's `parent_block_hash`). |
 | Beacon-backed handlers (4 endpoints) | Done: `epoch/latest`, `ethstore/latest`, `validator/{ids}`, `withdrawalCredentials`. |
-| Deposit gap and the double-deposit check | Done: `internal/gap` and `internal/api/doubledeposit.go`. Checked live on Mainnet (Fulu): a new deposit was found in a block the state didn't cover yet. Checked live on Hoodi (Gloas): the gap stays valid, and builder and pending-only keys are found. Still to do: see a live Hoodi deposit land in an uncovered block. |
+| Deposit gap and the double-deposit check | Done: `internal/gap` and `internal/api/doubledeposit.go`. Checked live on Mainnet (Fulu): a new deposit was found in a block the state didn't cover yet. Checked live on Hoodi (Gloas): the gap stays valid, and builder and pending-only keys are found. Over about 22 hours on Hoodi, 30 deposits landed in blocks the state didn't cover yet, and each was found within a second. |
 | Deposit indexer and Postgres | Done: `internal/store` (goose migrations, cursor, rewind, indexer lock), `internal/depositindexer` (backfill, follow, reorgs, branch checks), network presets, and Postgres in `docker-compose.example.yaml`. Run against a Mainnet archive node (reth); a full backfill takes a few hours. |
 | Deposit signature verification | Done: `internal/deposit`, blst. Tested on real Mainnet deposits, valid and invalid. |
 | Deposit-backed handler (`validator/eth1/{address}`) | Done: `internal/api/deposits.go`, with the schema, chain and cursor freshness 503s. |
@@ -1021,8 +1021,7 @@ Suggested order, one commit (or PR) each:
    `internal/execution`, `internal/gap` and `validator/{pubkeys}/deposits`
    with the gap 503, with the tests listed in
    [Deposit gap](#deposit-gap-the-double-deposit-check). Checked live on
-   Mainnet and Hoodi. Still to do: see a live Hoodi deposit land in an
-   uncovered block (part of step 8).
+   Mainnet and Hoodi, including Hoodi deposits in uncovered blocks.
 3. **Postgres and migrations.** Done.
 4. **Deposit indexer.** Done, tested with a fake execution node and run on
    Mainnet. Still to do: a run on Hoodi, which runs Gloas.
