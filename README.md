@@ -29,8 +29,9 @@ described in [openapi.yaml](openapi.yaml). The api serves `/healthz` and
 cp docker-compose.example.yaml docker-compose.yaml
 # put BEACON_URL, EL_URL and the three database passwords in .env: see the
 # top of the example file. If your nodes need an API key, put RPC_API_KEY
-# there too and uncomment the *_HEADER lines in docker-compose.yaml. For a
-# network other than Mainnet, change the indexer's LAUNCHPAD_NETWORK.
+# and RPC_BASIC_AUTH there too and uncomment the *_HEADER lines in
+# docker-compose.yaml. For a network other than Mainnet, change the
+# indexer's LAUNCHPAD_NETWORK.
 docker compose up --build
 ```
 

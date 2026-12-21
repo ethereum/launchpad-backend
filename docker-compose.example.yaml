@@ -7,6 +7,7 @@
 #   BEACON_URL=https://beacon.example.com
 #   EL_URL=https://execution.example.com
 #   RPC_API_KEY=...                 # only if you uncomment the *_HEADER lines
+#   RPC_BASIC_AUTH=...              # printf 'launchpad_backend:%s' "$RPC_API_KEY" | base64 | tr -d '\n'
 #   POSTGRES_PASSWORD=...           # superuser, local only
 #   INDEXER_DB_PASSWORD=...
 #   API_DB_PASSWORD=...
@@ -56,7 +57,7 @@ services:
       LAUNCHPAD_DATABASE_MAX_CONNS: 4
       LAUNCHPAD_EXECUTION_URL: ${EL_URL:?set EL_URL in .env}
       # Uncomment the *_HEADER lines if your nodes need an API key.
-      # LAUNCHPAD_EXECUTION_HEADER: "X-API-Key: ${RPC_API_KEY:?set RPC_API_KEY in .env}"
+      # LAUNCHPAD_EXECUTION_HEADER: "Authorization: Basic ${RPC_BASIC_AUTH:?set RPC_BASIC_AUTH in .env}"
       # Optional: checks the network against the beacon node at startup.
       LAUNCHPAD_BEACON_URL: ${BEACON_URL:?set BEACON_URL in .env}
       # LAUNCHPAD_BEACON_HEADER: "Authorization: Bearer ${RPC_API_KEY:?set RPC_API_KEY in .env}"
@@ -85,7 +86,7 @@ services:
       # The execution node paired with BEACON_URL, for validator/{pubkeys}/deposits.
       LAUNCHPAD_EXECUTION_URL: ${EL_URL:?set EL_URL in .env}
       # Uncomment it if your node needs an API key.
-      # LAUNCHPAD_EXECUTION_HEADER: "X-API-Key: ${RPC_API_KEY:?set RPC_API_KEY in .env}"
+      # LAUNCHPAD_EXECUTION_HEADER: "Authorization: Basic ${RPC_BASIC_AUTH:?set RPC_BASIC_AUTH in .env}"
       LAUNCHPAD_LOG_LEVEL: info
     # A Mainnet index needs about 1-2 GB while a new one is being built.
     mem_limit: 3g

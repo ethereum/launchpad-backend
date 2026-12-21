@@ -900,10 +900,11 @@ Beacon and execution requests refuse redirects to another scheme or host,
 so any header name is safe for them. The head event stream doesn't use that
 client yet (item 9 of [Remaining work](#remaining-work)), so send the beacon
 node's key as `Authorization: Bearer …`, which Go drops on a redirect to an
-unrelated host. The execution node can take whichever header its gateway
-expects, such as `X-API-Key`: eRPC reads `Authorization: Bearer` as a JWT,
-not as a secret key. `database-url` contains the
-password. Set it through
+unrelated host. Send the execution node's key as `Authorization: Basic`,
+base64 of `launchpad_backend:<key>`: eRPC takes the password as the secret
+and ignores the username, and it reads `Authorization: Bearer` as a JWT, not
+as a secret key. Don't use custom key headers such as `X-API-Key`.
+`database-url` contains the password. Set it through
 `LAUNCHPAD_DATABASE_URL` (e.g. from a secret store) rather than a flag, which
 shows up in process listings. Never write it to logs: log the host and
 database only. pgx also reads the standard `PG*` variables, so a deployment
@@ -1047,11 +1048,6 @@ Suggested order, one commit (or PR) each:
    header such as `X-API-Key` would be kept on any redirect. Fix it in
    go-eth2-client (for example, use the client from `WithHTTPClient` for
    events too), then upgrade.
-10. **Execution key header.** The examples send the execution node's key as
-    `X-API-Key`, because the gateway in front of our execution nodes only
-    accepts that header. We have asked for it to pass `Authorization`
-    through, which eRPC accepts as `Basic` with the key as the password.
-    Once it does, switch the examples to `Authorization: Basic`.
 
 ## Open questions
 
