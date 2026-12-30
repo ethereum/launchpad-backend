@@ -69,7 +69,7 @@ type Indexer struct {
 	domain  [32]byte
 	metrics *metrics
 
-	// span is the current range size: halved when eth_getLogs fails,
+	// span is the current range size: halved when reading a range fails,
 	// doubled back towards LogRange after each success.
 	span uint64
 
@@ -275,9 +275,7 @@ func (x *Indexer) indexRange(ctx context.Context, cur *store.Cursor, from, to ui
 
 	logs, err := x.el.Logs(ctx, p.DepositContract, deposit.EventTopic, from, to)
 	if err != nil {
-		if x.span > 1 {
-			x.span /= 2
-		}
+		x.halveSpan()
 		return 0, err
 	}
 	logs = slices.DeleteFunc(logs, func(l execution.Log) bool { return l.Removed })
@@ -295,11 +293,17 @@ func (x *Indexer) indexRange(ctx context.Context, cur *store.Cursor, from, to ui
 		}
 	}
 
+	// Both make a call per item, so a range with many deposits can exceed
+	// the execution node's rate limit every time it is tried.
 	senders, err := x.senders(ctx, logs)
 	if err != nil {
+		x.halveSpan()
 		return 0, err
 	}
 	if err := x.checkLogBlocks(ctx, logs); err != nil {
+		if !errors.Is(err, errBranchChanged) {
+			x.halveSpan()
+		}
 		return 0, err
 	}
 	valid, err := x.verify(ctx, events)
@@ -373,6 +377,10 @@ func (x *Indexer) senders(ctx context.Context, logs []execution.Log) ([][20]byte
 	}
 	return out, nil
 }
+
+// halveSpan makes the next range half as long, in case this one asked for
+// too much.
+func (x *Indexer) halveSpan() { x.span = max(x.span/2, 1) }
 
 // checkLogBlocks checks that every log's block is canonical: its hash
 // equals the canonical header's at that height.

@@ -475,7 +475,8 @@ this index. It is served from the beacon state plus the
 
 1. Backfill from the cursor, or the start block, to `head − confirmations`
    in ranges of N blocks (configurable, e.g. 2000). Halve the range when the
-   node rejects a large `eth_getLogs`.
+   node rejects a large `eth_getLogs`, or the lookups of its deposits'
+   transactions and blocks, which a rate limit can refuse.
 2. For each range: decode the logs, fetch senders and the range's last
    header, and verify each deposit's signature. Keep only the first deposit
    of each (sender, pubkey) within the range, then insert those rows and
@@ -897,7 +898,7 @@ Decided. Every setting below is implemented (**Existing**).
 | `poll-interval` | deposit-indexer | `12s` | **Existing.** Wait when caught up, and after an error. |
 | `session-timeout` | deposit-indexer | `1m` | **Existing.** How long Postgres keeps the indexer lock after the indexer goes silent, before a standby can take over. At least `4s`; the indexer pings every quarter of it. |
 | `rewind` | deposit-indexer | `64` | **Existing.** Blocks to delete and re-index after a detected reorg. |
-| `log-range` | deposit-indexer | `2000` | **Existing.** Blocks per `eth_getLogs` call (halved on error). |
+| `log-range` | deposit-indexer | `2000` | **Existing.** Blocks per `eth_getLogs` call (halved when reading a range fails). |
 | `chain-id`, `deposit-contract`, `start-block`, `genesis-fork-version` | deposit-indexer | from `network` | **Existing.** Overrides for the presets. |
 
 **Credentials:** `beacon-header` and `execution-header` may hold an API key;
