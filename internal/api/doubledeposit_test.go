@@ -99,6 +99,9 @@ func TestValidatorDepositsUnavailable(t *testing.T) {
 		{"optimistic index", freshSnapshot(optimistic, testNow), "beacon index is optimistic"},
 		{"gap doesn't reach the state", &gap.Snapshot{Index: idx, Head: freshSnapshot(idx, testNow).Head}, "execution chain does not reach the beacon state"},
 		{"stale execution head", stale, "execution head is 37s old"},
+		{"expired", &gap.Snapshot{Head: stale.Head}, "execution head is 37s old"},
+		// Not expected, but it must not panic or answer 200.
+		{"no index", &gap.Snapshot{Head: freshSnapshot(idx, testNow).Head}, "execution chain does not reach the beacon state"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

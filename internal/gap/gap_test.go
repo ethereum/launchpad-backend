@@ -335,6 +335,44 @@ func run(t *testing.T, g *Gap) {
 
 // A new index refreshes the gap at once, and each snapshot holds the index
 // it was walked from, even while the source moves on.
+// While the execution node fails, a snapshot too old to serve must not keep
+// its index in memory.
+func TestExpireDropsTheIndex(t *testing.T) {
+	el := newFakeEL()
+	el.extend(0, [32]byte{}, 0, 10)
+	g := newGap(el, &fakeSource{idx: index(t, hashOf(0, 9))}, time.Hour)
+	g.cfg.MaxAge = 36 * time.Second
+	g.expire(time.Now()) // nothing to expire yet
+	before := refresh(t, g)
+
+	g.expire(before.HeadTime().Add(g.cfg.MaxAge))
+	if g.Current() != before {
+		t.Fatal("a snapshot that can still be served expired")
+	}
+	g.expire(before.HeadTime().Add(g.cfg.MaxAge + time.Second))
+	if s := g.Current(); s.Index != nil || s.Valid || s.Head != before.Head {
+		t.Errorf("snapshot %+v, want only the head", s)
+	}
+
+	// The node answers again.
+	if s := refresh(t, g); s.Index == nil || !s.Valid {
+		t.Errorf("snapshot %+v after recovery", s)
+	}
+}
+
+func TestRunExpiresTheSnapshotWhenRefreshesFail(t *testing.T) {
+	el := newFakeEL()
+	el.extend(0, [32]byte{}, 0, 10) // block times are decades old
+	g := newGap(el, &fakeSource{idx: index(t, hashOf(0, 9))}, time.Millisecond)
+	run(t, g)
+	waitFor(t, "first snapshot", func() bool { s := g.Current(); return s != nil && s.Valid })
+	el.mu.Lock()
+	el.failLogs = true
+	el.mu.Unlock()
+	el.extend(0, hashOf(0, 10), 10, 11)
+	waitFor(t, "the index to be dropped", func() bool { return g.Current().Index == nil })
+}
+
 func TestRunRefreshesOnNewIndex(t *testing.T) {
 	el := newFakeEL()
 	el.extend(0, [32]byte{}, 0, 10)

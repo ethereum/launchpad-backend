@@ -368,7 +368,9 @@ reaches a recent execution head.
    for, the head's hash, number and timestamp, and the set of gap pubkeys.
    Swap it in with `atomic.Pointer`, like the index. A failed refresh
    keeps the previous snapshot; its head ages until the freshness rule
-   trips. The beacon `Indexer.Changed()` channel triggers the refresh on a
+   trips. The snapshot then drops its index and becomes invalid, or the
+   old index would stay in memory for as long as the execution node fails.
+   The beacon `Indexer.Changed()` channel triggers the refresh on a
    new index. The deposits handler
    loads the snapshot once and uses its index, so the state and the gap
    always belong together.
@@ -815,7 +817,7 @@ users looked up which wallets. Requests that match no operation use
 | `launchpad_beacon_state_fetch_failures_total` | counter | | Failed state fetches or builds (the previous index stays in place). |
 | `launchpad_beacon_index_validators` | gauge | | Validators in the current index. |
 | `launchpad_deposit_index_age_seconds` | gauge, computed at scrape time | | Now minus the deposit cursor's block timestamp, as `api` sees it. This is the value its 503 rule uses. |
-| `launchpad_deposit_gap_valid` | gauge | | 1 when the deposit gap reaches the index's coverage hash, otherwise 0. |
+| `launchpad_deposit_gap_valid` | gauge | | 1 when the deposit gap reaches the index's coverage hash, otherwise 0. Also 0 once refreshes have failed for longer than `max-gap-age`. |
 | `launchpad_deposit_gap_blocks` | gauge | | Execution blocks in the current deposit gap. |
 | `launchpad_execution_rpc_errors_total` | counter | `method` | Failed JSON-RPC calls of the deposit gap. A missing block is not counted. |
 | `launchpad_execution_head_age_seconds` | gauge, computed at scrape time | | Now minus the gap head's timestamp. This is the value the deposits endpoint's 503 rule uses. |

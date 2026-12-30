@@ -42,7 +42,8 @@ type IndexSource interface {
 // after it is published.
 type Snapshot struct {
 	// Index is the index the gap was walked from. Use it, not the
-	// Indexer's current one, so the state and the gap belong together.
+	// Indexer's current one, so the state and the gap belong together. It
+	// is nil once the snapshot is older than Config.MaxAge.
 	Index *beacon.Index
 	// Valid is whether the walk from Head reached the index's coverage
 	// hash. If not, the gap can't say a key was never deposited.
@@ -68,7 +69,8 @@ func NewSnapshot(idx *beacon.Index, head execution.Header, blocks int, pubkeys [
 
 // Deposited reports whether pk is in the snapshot's index or its gap. A
 // false answer means "never deposited" only if the snapshot is Valid and
-// fresh, and its Index is not optimistic: the caller checks those.
+// fresh, and its Index is not optimistic: the caller checks those first.
+// The snapshot must be Valid: others may have no Index.
 func (s *Snapshot) Deposited(pk phase0.BLSPubKey) bool {
 	if s.Index.Deposited(pk) {
 		return true
@@ -86,6 +88,9 @@ type Config struct {
 	MaxBlocks int
 	// Poll is how often to poll the execution head.
 	Poll time.Duration
+	// MaxAge is how old a Snapshot's head may be before the deposits
+	// endpoint stops trusting it.
+	MaxAge time.Duration
 }
 
 // refreshTimeout bounds one refresh's calls to the execution node.
@@ -134,7 +139,8 @@ func (g *Gap) Current() *Snapshot {
 
 // Run refreshes the gap on every new index and every Poll until ctx is
 // cancelled. A failed refresh keeps the previous Snapshot: its head ages,
-// so the deposits endpoint's freshness rule stops trusting it.
+// so the deposits endpoint's freshness rule stops trusting it, and expire
+// then drops its index.
 func (g *Gap) Run(ctx context.Context) error {
 	ticker := time.NewTicker(g.cfg.Poll)
 	defer ticker.Stop()
@@ -144,6 +150,7 @@ func (g *Gap) Run(ctx context.Context) error {
 		changed := g.src.Changed()
 		if err := g.refresh(ctx); err != nil && ctx.Err() == nil {
 			g.log.Warn("deposit gap refresh failed", "err", err)
+			g.expire(time.Now())
 		}
 		select {
 		case <-ctx.Done():
@@ -152,6 +159,17 @@ func (g *Gap) Run(ctx context.Context) error {
 		case <-ticker.C:
 		}
 	}
+}
+
+// expire replaces a Snapshot too old to be served with an invalid one that
+// has the same head but no index. Otherwise the old index, hundreds of MB,
+// would stay in memory for as long as the execution node fails.
+func (g *Gap) expire(now time.Time) {
+	s := g.current.Load()
+	if s == nil || s.Index == nil || now.Sub(s.HeadTime()) <= g.cfg.MaxAge {
+		return
+	}
+	g.current.Store(&Snapshot{Head: s.Head})
 }
 
 // refresh walks the gap for the current index and publishes it.

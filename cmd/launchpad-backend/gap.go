@@ -67,6 +67,7 @@ func runGap(ctx context.Context, log *slog.Logger, cfg apiConfig, chain *chainHo
 		Contract:  params.DepositContract,
 		MaxBlocks: cfg.MaxGapBlocks,
 		Poll:      cfg.ExecutionPoll,
+		MaxAge:    cfg.MaxGapAge,
 	}, log)
 	if err := registerAll(reg, g.Collectors()); err != nil {
 		return err
