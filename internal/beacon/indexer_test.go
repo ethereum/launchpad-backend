@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -22,13 +23,17 @@ import (
 )
 
 // fakeClient serves states whose slot is the first byte of the requested
-// state root. The head block header names state root {1}, at slot 1.
+// state root. The head block header names state root {headSlot}, at that
+// slot (0 means 1).
 type fakeClient struct {
-	mu        sync.Mutex
-	head      func(context.Context, *apiv1.HeadEvent)
-	requested []string
-	release   chan struct{} // if non-nil, each fetch waits for a value
-	fail      bool
+	mu       sync.Mutex
+	head     func(context.Context, *apiv1.HeadEvent)
+	headSlot byte
+	// subscriptions holds the context of each Events call.
+	subscriptions []context.Context
+	requested     []string
+	release       chan struct{} // if non-nil, each fetch waits for a value
+	fail          bool
 	// spec is served by Spec. nil means SLOTS_PER_EPOCH 32 and 12s slots.
 	spec map[string]any
 	// specFailures is how many Spec calls fail, as if the node were down.
@@ -38,14 +43,19 @@ type fakeClient struct {
 	// wrongSlot serves each state one slot later than its root says, and
 	// noState serves no state at all.
 	wrongSlot, noState bool
+	// notFound is how many state fetches answer 404.
+	notFound int
 }
 
 func (f *fakeClient) BeaconBlockHeader(_ context.Context, opts *api.BeaconBlockHeaderOpts) (*api.Response[*apiv1.BeaconBlockHeader], error) {
 	if opts.Block != "head" {
 		return nil, fmt.Errorf("unexpected block %q", opts.Block)
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	slot := max(f.headSlot, 1)
 	return &api.Response[*apiv1.BeaconBlockHeader]{Data: &apiv1.BeaconBlockHeader{
-		Header: &phase0.SignedBeaconBlockHeader{Message: &phase0.BeaconBlockHeader{Slot: 1, StateRoot: phase0.Root{1}}},
+		Header: &phase0.SignedBeaconBlockHeader{Message: &phase0.BeaconBlockHeader{Slot: phase0.Slot(slot), StateRoot: phase0.Root{slot}}},
 	}}, nil
 }
 
@@ -62,10 +72,11 @@ func (f *fakeClient) Spec(context.Context, *api.SpecOpts) (*api.Response[map[str
 	return &api.Response[map[string]any]{Data: f.spec}, nil
 }
 
-func (f *fakeClient) Events(_ context.Context, opts *api.EventsOpts) error {
+func (f *fakeClient) Events(ctx context.Context, opts *api.EventsOpts) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.head = opts.HeadHandler
+	f.subscriptions = append(f.subscriptions, ctx)
 	return nil
 }
 
@@ -73,6 +84,10 @@ func (f *fakeClient) BeaconState(ctx context.Context, opts *api.BeaconStateOpts)
 	f.mu.Lock()
 	f.requested = append(f.requested, opts.State)
 	release, fail, wrongSlot, noState := f.release, f.fail, f.wrongSlot, f.noState
+	notFound := f.notFound > 0
+	if notFound {
+		f.notFound--
+	}
 	f.mu.Unlock()
 	if release != nil {
 		select {
@@ -83,6 +98,9 @@ func (f *fakeClient) BeaconState(ctx context.Context, opts *api.BeaconStateOpts)
 	}
 	if fail {
 		return nil, errors.New("boom")
+	}
+	if notFound {
+		return nil, fmt.Errorf("fetch: %w", &api.Error{Method: http.MethodGet, StatusCode: http.StatusNotFound})
 	}
 	if noState {
 		return &api.Response[*spec.VersionedBeaconState]{}, nil
@@ -265,6 +283,72 @@ func TestKeepsPreviousIndexOnFailure(t *testing.T) {
 	}
 	if got := idx.Current().Slot; got != 1 {
 		t.Errorf("slot %d after failed fetch, want 1", got)
+	}
+}
+
+// Some nodes announce a head just before they can serve its state.
+func TestRetriesStateNotFound(t *testing.T) {
+	old := notFoundRetries
+	notFoundRetries = []time.Duration{time.Millisecond, time.Millisecond}
+	f := &fakeClient{}
+	// Registered before start's cleanup, so it runs after Run has stopped.
+	t.Cleanup(func() { notFoundRetries = old })
+	idx := start(t, f)
+	waitFor(t, "startup index", slotIs(idx, 1))
+
+	f.mu.Lock()
+	f.notFound = 2
+	f.mu.Unlock()
+	sendAndWait(t, idx, f, 2)
+	if got := idx.Current().Slot; got != 2 {
+		t.Errorf("slot %d after two 404s, want 2", got)
+	}
+
+	// A state that stays missing is given up on.
+	f.mu.Lock()
+	f.notFound = 100
+	f.mu.Unlock()
+	before := len(f.requests())
+	sendAndWait(t, idx, f, 3)
+	if n := len(f.requests()) - before; n != 3 {
+		t.Errorf("%d requests for a missing state, want 3", n)
+	}
+	if got := idx.Current().Slot; got != 2 {
+		t.Errorf("slot %d after a missing state, want 2", got)
+	}
+}
+
+func TestSubscribesAgainWhenHeadsStop(t *testing.T) {
+	f := &fakeClient{spec: map[string]any{"SLOTS_PER_EPOCH": uint64(32), "SLOT_DURATION_MS": uint64(5)}}
+	idx := start(t, f)
+	waitFor(t, "startup index", slotIs(idx, 1))
+	f.mu.Lock()
+	f.headSlot = 4
+	first, firstCtx := f.head, f.subscriptions[0]
+	f.mu.Unlock()
+
+	// No head event names slot 4: only reading the head finds it.
+	waitFor(t, "slot 4", slotIs(idx, 4))
+	if firstCtx.Err() == nil {
+		t.Error("the silent subscription is still open")
+	}
+	first(context.Background(), &apiv1.HeadEvent{Slot: 9, State: phase0.Root{9}})
+	if ev := idx.latestHead.Load(); ev != nil {
+		t.Errorf("took head %d from the replaced subscription", ev.Slot)
+	}
+
+	// The new subscription may reach a node that is behind.
+	f.mu.Lock()
+	f.headSlot = 2
+	n := len(f.subscriptions)
+	f.mu.Unlock()
+	waitFor(t, "two more subscriptions", func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return len(f.subscriptions) >= n+2
+	})
+	if got := idx.Current().Slot; got != 4 {
+		t.Errorf("slot %d after reading an older head, want 4", got)
 	}
 }
 

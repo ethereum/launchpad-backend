@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,6 +13,7 @@ import (
 	eth2client "github.com/attestantio/go-eth2-client"
 	"github.com/attestantio/go-eth2-client/api"
 	apiv1 "github.com/attestantio/go-eth2-client/api/v1"
+	"github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 )
 
@@ -40,6 +42,13 @@ type Indexer struct {
 	// by Run before it indexes anything. Only Run's goroutine uses them.
 	slotsPerEpoch uint64
 	slotDuration  time.Duration
+
+	// unsubscribe ends the current head event subscription. Only Run's
+	// goroutine uses it.
+	unsubscribe context.CancelFunc
+	// lastEvent is when the last head event arrived, or the subscription
+	// started, in Unix nanoseconds.
+	lastEvent atomic.Int64
 
 	// latestHead is the most recent head event not yet indexed.
 	latestHead atomic.Pointer[apiv1.HeadEvent]
@@ -95,12 +104,27 @@ func (i *Indexer) publish(idx *Index) {
 // node again.
 var setupRetry = 5 * time.Second
 
+// notFoundRetries are the waits before asking again for a state the beacon
+// node answered 404 for. Lighthouse announces a head about 20 ms before it
+// can serve that state.
+var notFoundRetries = []time.Duration{
+	50 * time.Millisecond, 100 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond, time.Second,
+}
+
+// quietSlots is how many slots may pass without a head event before Run
+// subscribes again. A few missed slots in a row are rare, and subscribing
+// again after them does no harm.
+const quietSlots = 3
+
 // errBadSpec marks a spec that can't be used: retrying won't help.
 var errBadSpec = errors.New("unusable beacon spec")
 
 // Run reads the chain spec, indexes the current head state, then re-indexes
 // on every head event until ctx is cancelled. Heads that arrive while a state
 // is being fetched are coalesced: only the newest one is indexed next.
+//
+// If head events stop, Run subscribes again and reads the head itself: the
+// connection may be to a node that went silent.
 //
 // While the beacon node can't be reached, Run keeps retrying, so the API
 // starts without it and stays not ready. It returns an error if the spec
@@ -124,14 +148,26 @@ func (i *Indexer) Run(ctx context.Context) error {
 	}
 
 	// Index the current head right away rather than waiting for the next slot.
-	i.notify()
+	i.update(ctx, true)
 
+	tick := time.NewTicker(i.slotDuration)
+	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-i.wake:
-			i.update(ctx)
+			i.update(ctx, false)
+		case <-tick.C:
+			quiet := time.Since(time.Unix(0, i.lastEvent.Load()))
+			if quiet < quietSlots*i.slotDuration {
+				continue
+			}
+			i.log.Warn("no head events; subscribing again", "quiet", quiet.Round(time.Millisecond))
+			if err := i.subscribe(ctx); err != nil && ctx.Err() == nil {
+				i.log.Warn("beacon node not available; retrying", "err", err)
+			}
+			i.update(ctx, true)
 		}
 	}
 }
@@ -141,9 +177,23 @@ func (i *Indexer) setup(ctx context.Context) error {
 	if err := i.readSpec(ctx); err != nil {
 		return err
 	}
+	return i.subscribe(ctx)
+}
+
+// subscribe subscribes to head events, ending the previous subscription.
+func (i *Indexer) subscribe(ctx context.Context) error {
+	if i.unsubscribe != nil {
+		i.unsubscribe()
+	}
+	ctx, i.unsubscribe = context.WithCancel(ctx)
+	i.lastEvent.Store(time.Now().UnixNano())
 	if err := i.client.Events(ctx, &api.EventsOpts{
 		Topics: []string{"head"},
 		HeadHandler: func(_ context.Context, ev *apiv1.HeadEvent) {
+			if ctx.Err() != nil {
+				return // a late event from a subscription that was replaced
+			}
+			i.lastEvent.Store(time.Now().UnixNano())
 			i.latestHead.Store(ev)
 			i.notify()
 		},
@@ -195,31 +245,18 @@ type target struct {
 	optimistic bool
 }
 
-// update indexes the newest head, if it isn't indexed already. At startup,
-// before any head event, it reads the head block's header and indexes that
-// block's state, so every state is fetched by root and checked against its
-// slot.
-func (i *Indexer) update(ctx context.Context) {
+// update indexes the newest head, if it isn't indexed already. If no head
+// event is waiting and poll is set, it reads the head block's header and
+// indexes that block's state, so every state is fetched by root and checked
+// against its slot.
+func (i *Indexer) update(ctx context.Context, poll bool) {
 	cur := i.current.Load()
 	var t target
 	switch ev := i.latestHead.Swap(nil); {
 	case ev != nil:
 		defer i.headsHandled.Add(1)
 		t = target{root: ev.State, slot: ev.Slot, optimistic: ev.ExecutionOptimistic}
-		if cur != nil && cur.StateRoot == t.root {
-			// Same state, but the beacon node may have finished (or
-			// undone) validating its execution payload. Publish a copy with
-			// the new flag: a published Index is never changed, and the
-			// copy shares its read-only contents.
-			if cur.Optimistic != t.optimistic {
-				next := *cur
-				next.Optimistic = t.optimistic
-				i.publish(&next)
-				i.log.Info("beacon state optimistic status changed", "slot", next.Slot, "optimistic", t.optimistic)
-			}
-			return
-		}
-	case cur != nil:
+	case !poll:
 		// A head that arrived during the previous update was already
 		// picked up by it, leaving a wake-up with nothing new to index.
 		return
@@ -232,13 +269,30 @@ func (i *Indexer) update(ctx context.Context) {
 			}
 			return
 		}
+		if cur != nil && t.slot < cur.Slot {
+			return // the node that answered is behind
+		}
+	}
+
+	if cur != nil && cur.StateRoot == t.root {
+		// Same state, but the beacon node may have finished (or undone)
+		// validating its execution payload. Publish a copy with the new
+		// flag: a published Index is never changed, and the copy shares its
+		// read-only contents.
+		if cur.Optimistic != t.optimistic {
+			next := *cur
+			next.Optimistic = t.optimistic
+			i.publish(&next)
+			i.log.Info("beacon state optimistic status changed", "slot", next.Slot, "optimistic", t.optimistic)
+		}
+		return
 	}
 
 	stateID := t.root.String()
 	start := time.Now()
 	fetchCtx, cancel := context.WithTimeout(ctx, i.fetchTimeout)
 	defer cancel()
-	resp, err := i.client.BeaconState(fetchCtx, &api.BeaconStateOpts{State: stateID})
+	resp, err := i.fetchState(fetchCtx, stateID)
 	if err == nil && (resp == nil || resp.Data == nil) {
 		err = errors.New("beacon node returned no state")
 	}
@@ -275,6 +329,23 @@ func (i *Indexer) update(ctx context.Context) {
 		"pending_deposits", len(idx.pendingDeposits),
 		"fetch", fetched.Round(time.Millisecond),
 		"total", time.Since(start).Round(time.Millisecond))
+}
+
+// fetchState fetches a state, asking again if the beacon node doesn't have
+// it yet.
+func (i *Indexer) fetchState(ctx context.Context, stateID string) (*api.Response[*spec.VersionedBeaconState], error) {
+	for n := 0; ; n++ {
+		resp, err := i.client.BeaconState(ctx, &api.BeaconStateOpts{State: stateID})
+		var apiErr *api.Error
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound || n == len(notFoundRetries) {
+			return resp, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(notFoundRetries[n]):
+		}
+	}
 }
 
 // headTarget reads the head block's header: its state root and slot, and

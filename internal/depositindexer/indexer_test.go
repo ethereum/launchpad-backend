@@ -70,6 +70,9 @@ type fakeChain struct {
 	logs    map[uint64][]fakeLog
 	// failLogsAbove makes eth_getLogs fail for ranges wider than this.
 	failLogsAbove uint64
+	// failSendersAbove and failHeadersAbove do the same for requests for
+	// more items than this, like a rate limit.
+	failSendersAbove, failHeadersAbove int
 	// afterLogs runs once after the next eth_getLogs, to change the chain
 	// mid-range.
 	afterLogs func()
@@ -126,6 +129,9 @@ func (c *fakeChain) BlockNumber(context.Context) (uint64, error) {
 func (c *fakeChain) Headers(_ context.Context, numbers []uint64) ([]execution.Header, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.failHeadersAbove > 0 && len(numbers) > c.failHeadersAbove {
+		return nil, errors.New("rate-limit exceeded")
+	}
 	out := make([]execution.Header, len(numbers))
 	for i, n := range numbers {
 		if n > c.head {
@@ -164,6 +170,9 @@ func (c *fakeChain) Logs(_ context.Context, _ [20]byte, _ [32]byte, from, to uin
 func (c *fakeChain) Senders(_ context.Context, txs [][32]byte) ([][20]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.failSendersAbove > 0 && len(txs) > c.failSendersAbove {
+		return nil, errors.New("rate-limit exceeded")
+	}
 	out := make([][20]byte, len(txs))
 	for i, tx := range txs {
 		from, ok := c.senders[tx]
@@ -440,6 +449,28 @@ func TestLogsErrorHalvesTheRange(t *testing.T) {
 		if r[1]-r[0]+1 > 32 {
 			t.Errorf("range %v stayed wider than the node accepts", r)
 		}
+	}
+}
+
+// A range with too many deposits to look up at once is split.
+func TestLookupErrorHalvesTheRange(t *testing.T) {
+	for name, limit := range map[string]func(*fakeChain){
+		"senders": func(c *fakeChain) { c.failSendersAbove = 3 },
+		"headers": func(c *fakeChain) { c.failHeadersAbove = 3 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			start := network.Presets["mainnet"].StartBlock
+			c := newChain(start + 40)
+			limit(c)
+			for i := range byte(16) {
+				c.addDeposit(t, start+8+uint64(i), validDeposit, i+1)
+			}
+			st := &fakeStore{}
+			steps(t, testIndexer(c, st, 64))
+			if len(st.rows) != 16 || st.cursor.BlockNumber != start+38 {
+				t.Fatalf("%d rows, cursor %+v; want 16 rows, cursor at %d", len(st.rows), st.cursor, start+38)
+			}
+		})
 	}
 }
 
