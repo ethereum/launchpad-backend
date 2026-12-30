@@ -942,7 +942,7 @@ docker-compose.example.yaml  a local stack: Postgres, the indexer and the api
 ```
 
 - **Build and test:** `go build ./...`, `go vet ./...` and
-  `go test -race ./...`. Go 1.26 is required; with `GOTOOLCHAIN=auto` (the
+  `go test -race ./...`. Go 1.27 is required; with `GOTOOLCHAIN=auto` (the
   default), Go downloads it.
 - **Regenerate the server:** `go generate ./internal/api`.
 - **Commits:** small and scoped. Agree the scope of each one before
@@ -1007,7 +1007,7 @@ workflow), then builds and pushes the image to GitHub Container Registry:
 
 ### Container image (`Dockerfile`)
 
-- **Multi-stage build.** The builder is `golang:1.26-bookworm`, with
+- **Multi-stage build.** The builder is `golang:1.27-bookworm`, with
   `CGO_ENABLED=1` (needed for blst).
 - **Runtime image:** `gcr.io/distroless/base-debian12:nonroot`. It provides
   the glibc the cgo binary needs, runs as non-root and has no shell.

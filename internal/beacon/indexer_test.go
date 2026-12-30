@@ -100,7 +100,7 @@ func (f *fakeClient) BeaconState(ctx context.Context, opts *api.BeaconStateOpts)
 		return nil, errors.New("boom")
 	}
 	if notFound {
-		return nil, fmt.Errorf("fetch: %w", &api.Error{Method: http.MethodGet, StatusCode: http.StatusNotFound})
+		return nil, errors.Join(errors.New("fetch"), &api.Error{Method: http.MethodGet, StatusCode: http.StatusNotFound})
 	}
 	if noState {
 		return &api.Response[*spec.VersionedBeaconState]{}, nil

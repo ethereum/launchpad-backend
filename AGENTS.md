@@ -23,7 +23,7 @@ go generate ./internal/api          # after any change to openapi.yaml
 npx @redocly/cli lint openapi.yaml  # spec must stay lint-clean
 ```
 
-Go 1.26 is required. With `GOTOOLCHAIN=auto` (the default), Go downloads it.
+Go 1.27 is required. With `GOTOOLCHAIN=auto` (the default), Go downloads it.
 
 ## Rules
 
