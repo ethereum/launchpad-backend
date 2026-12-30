@@ -191,6 +191,10 @@ conventions in its `info.description` apply everywhere. In brief:
     counts as a failed fetch and is not published. Publishing it would
     record the wrong state under the event's root, and a repeat of that
     root would then be skipped.
+- If no head event arrives for three slots, the indexer subscribes again and
+  indexes the head block's state as at startup, unless that is older than
+  the index. A proxy can leave the event stream on a node that went silent:
+  the connection stays open, and nothing else would notice.
 - A new `*Index` is published with `atomic.Pointer.Store`. A failed fetch or
   build is logged and leaves the previous index in place.
 - `Indexer.Current()` returns the latest index, or `nil` before the first
