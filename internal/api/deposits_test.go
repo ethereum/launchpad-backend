@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/launchpad-backend/internal/beacon"
 	"github.com/ethereum/launchpad-backend/internal/store"
 )
 
@@ -23,6 +24,7 @@ type fakeDeposits struct {
 	cursor                         *store.Cursor
 	bySender                       map[[20]byte][]store.SenderDeposit
 	limit, offset                  int // the last page asked for
+	onQuery                        func()
 }
 
 func (f *fakeDeposits) CheckSchema(context.Context) error { return f.schemaErr }
@@ -33,6 +35,9 @@ func (f *fakeDeposits) Cursor(context.Context) (*store.Cursor, error) {
 
 func (f *fakeDeposits) DepositsBySender(_ context.Context, from [20]byte, limit, offset int) ([]store.SenderDeposit, error) {
 	f.limit, f.offset = limit, offset
+	if f.onQuery != nil {
+		f.onQuery()
+	}
 	if f.queryErr != nil {
 		return nil, f.queryErr
 	}
@@ -104,6 +109,28 @@ func TestGetValidatorsByDepositor(t *testing.T) {
 		testPubkeys[3], unknownPubkey, testPubkeys[0])
 	if got := strings.TrimSpace(rr.Body.String()); got != want {
 		t.Errorf("body\n got %s\nwant %s", got, want)
+	}
+}
+
+// swapIndex is an IndexSource whose Index can be replaced.
+type swapIndex struct{ idx *beacon.Index }
+
+func (s *swapIndex) Current() *beacon.Index { return s.idx }
+
+// A request waiting for the database doesn't hold on to an index: it uses
+// the one that is current once the query returns.
+func TestGetValidatorsByDepositorTakesTheIndexLast(t *testing.T) {
+	src := &swapIndex{&beacon.Index{}}
+	next := testIndex(t)
+	d := testDeposits()
+	d.onQuery = func() { src.idx = next }
+	s := testNewServer(d, staticGap{})
+	s.now = func() time.Time { return testNow }
+
+	var got []ValidatorRef
+	get(t, newHandler(t, s, src), "/api/v1/validator/eth1/"+testAddress, &got)
+	if len(got) != 3 || got[0].Validatorindex == nil || *got[0].Validatorindex != 3 {
+		t.Errorf("got %+v, want validator indices from the new index", got)
 	}
 }
 

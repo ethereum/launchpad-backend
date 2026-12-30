@@ -50,8 +50,8 @@ Go 1.26 is required. With `GOTOOLCHAIN=auto` (the default), Go downloads it.
 - **Every endpoint that reads the beacon index returns 503 until the first
   index is built.** The index middleware (`internal/api/index.go`) does this:
   add the operation to `indexOperations` and read the index with
-  `indexFrom(ctx)`. Never call `Current()` in a handler, so one request
-  always sees one `*Index`.
+  `indexFrom(ctx)`, after any wait such as a database query. Never call
+  `Current()` in a handler, so one request always sees one `*Index`.
 - **The double-deposit check (`validator/{pubkeys}/deposits`) must return
   503 unless it has checked every execution block up to a recent execution
   head.** It is served from the beacon state (`validators`,

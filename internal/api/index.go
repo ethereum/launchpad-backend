@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sync"
 
 	"github.com/ethereum/launchpad-backend/internal/beacon"
 )
@@ -30,30 +31,33 @@ var indexOperations = map[string]bool{
 
 type indexKey struct{}
 
-// indexMiddleware loads the current index once per request, for the
-// operations in indexOperations, and stores it in the request context.
-// Handlers read it with indexFrom, so one request always sees one Index.
+// indexMiddleware gives the operations in indexOperations access to the
+// current index, or answers 503 while there is none. Handlers read it with
+// indexFrom. The first call loads it and later ones return the same Index,
+// so one request always sees one Index, but doesn't keep it in memory
+// before the handler needs it.
 func indexMiddleware(source IndexSource) StrictMiddlewareFunc {
 	return func(next StrictHandlerFunc, operationID string) StrictHandlerFunc {
 		if !indexOperations[operationID] {
 			return next
 		}
 		return func(ctx context.Context, w http.ResponseWriter, r *http.Request, request any) (any, error) {
-			idx := source.Current()
-			if idx == nil {
+			if source.Current() == nil {
 				return nil, errIndexNotReady
 			}
-			return next(context.WithValue(ctx, indexKey{}, idx), w, r, request)
+			return next(context.WithValue(ctx, indexKey{}, sync.OnceValue(source.Current)), w, r, request)
 		}
 	}
 }
 
-// indexFrom returns the index the middleware stored in ctx. It fails only
-// if the operation is missing from indexOperations.
+// indexFrom returns the request's index. An Index is hundreds of MB, and a
+// request that holds one keeps it in memory after a newer one replaces it:
+// call indexFrom after any wait, e.g. for the database. It fails only if the
+// operation is missing from indexOperations.
 func indexFrom(ctx context.Context) (*beacon.Index, error) {
-	idx, ok := ctx.Value(indexKey{}).(*beacon.Index)
+	load, ok := ctx.Value(indexKey{}).(func() *beacon.Index)
 	if !ok {
 		return nil, errors.New("no beacon index in request context: operation missing from indexOperations")
 	}
-	return idx, nil
+	return load(), nil
 }

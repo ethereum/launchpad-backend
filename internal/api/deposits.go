@@ -63,10 +63,6 @@ func (e *unavailableError) Unwrap() error { return e.err }
 // its cursor is within maxDepositLag of now: a stale index would silently
 // leave out recent deposits.
 func (s *Server) GetValidatorsByDepositor(ctx context.Context, req GetValidatorsByDepositorRequestObject) (GetValidatorsByDepositorResponseObject, error) {
-	idx, err := indexFrom(ctx)
-	if err != nil {
-		return nil, err
-	}
 	var from [20]byte
 	if !decodeHex(from[:], req.Eth1address) {
 		// The spec pattern admits only 20-byte addresses.
@@ -84,6 +80,12 @@ func (s *Server) GetValidatorsByDepositor(ctx context.Context, req GetValidators
 		return nil, &unavailableError{msg: "deposit index unavailable", err: err}
 	}
 
+	// Only now: requests can queue for a database connection, and shouldn't
+	// each keep an old index in memory meanwhile.
+	idx, err := indexFrom(ctx)
+	if err != nil {
+		return nil, err
+	}
 	data := make([]ValidatorRef, 0, len(rows))
 	for _, r := range rows {
 		ref := ValidatorRef{Publickey: hexString(r.Pubkey[:]), ValidSignature: r.ValidSignature}
