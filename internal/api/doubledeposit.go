@@ -60,14 +60,16 @@ func (s *Server) gapReady() (*gap.Snapshot, error) {
 	if snap == nil {
 		return nil, &unavailableError{msg: "deposit gap not ready"}
 	}
-	if snap.Index.Optimistic {
-		return nil, &unavailableError{msg: "beacon index is optimistic"}
+	// Age first: a snapshot that is too old may be invalid only because it
+	// expired. Valid before Index, which an expired one doesn't have.
+	if age := s.now().Sub(snap.HeadTime()); age > s.maxGapAge {
+		return nil, &unavailableError{msg: fmt.Sprintf("execution head is %s old", age.Round(time.Second))}
 	}
 	if !snap.Valid {
 		return nil, &unavailableError{msg: "execution chain does not reach the beacon state"}
 	}
-	if age := s.now().Sub(snap.HeadTime()); age > s.maxGapAge {
-		return nil, &unavailableError{msg: fmt.Sprintf("execution head is %s old", age.Round(time.Second))}
+	if snap.Index.Optimistic {
+		return nil, &unavailableError{msg: "beacon index is optimistic"}
 	}
 	return snap, nil
 }
