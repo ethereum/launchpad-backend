@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,6 +13,7 @@ import (
 	eth2client "github.com/attestantio/go-eth2-client"
 	"github.com/attestantio/go-eth2-client/api"
 	apiv1 "github.com/attestantio/go-eth2-client/api/v1"
+	"github.com/attestantio/go-eth2-client/spec"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 )
 
@@ -94,6 +96,13 @@ func (i *Indexer) publish(idx *Index) {
 // setupRetry is how long Run waits before trying an unreachable beacon
 // node again.
 var setupRetry = 5 * time.Second
+
+// notFoundRetries are the waits before asking again for a state the beacon
+// node answered 404 for. Lighthouse announces a head about 20 ms before it
+// can serve that state.
+var notFoundRetries = []time.Duration{
+	50 * time.Millisecond, 100 * time.Millisecond, 250 * time.Millisecond, 500 * time.Millisecond, time.Second,
+}
 
 // errBadSpec marks a spec that can't be used: retrying won't help.
 var errBadSpec = errors.New("unusable beacon spec")
@@ -238,7 +247,7 @@ func (i *Indexer) update(ctx context.Context) {
 	start := time.Now()
 	fetchCtx, cancel := context.WithTimeout(ctx, i.fetchTimeout)
 	defer cancel()
-	resp, err := i.client.BeaconState(fetchCtx, &api.BeaconStateOpts{State: stateID})
+	resp, err := i.fetchState(fetchCtx, stateID)
 	if err == nil && (resp == nil || resp.Data == nil) {
 		err = errors.New("beacon node returned no state")
 	}
@@ -275,6 +284,23 @@ func (i *Indexer) update(ctx context.Context) {
 		"pending_deposits", len(idx.pendingDeposits),
 		"fetch", fetched.Round(time.Millisecond),
 		"total", time.Since(start).Round(time.Millisecond))
+}
+
+// fetchState fetches a state, asking again if the beacon node doesn't have
+// it yet.
+func (i *Indexer) fetchState(ctx context.Context, stateID string) (*api.Response[*spec.VersionedBeaconState], error) {
+	for n := 0; ; n++ {
+		resp, err := i.client.BeaconState(ctx, &api.BeaconStateOpts{State: stateID})
+		var apiErr *api.Error
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound || n == len(notFoundRetries) {
+			return resp, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(notFoundRetries[n]):
+		}
+	}
 }
 
 // headTarget reads the head block's header: its state root and slot, and

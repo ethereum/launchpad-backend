@@ -185,6 +185,8 @@ conventions in its `info.description` apply everywhere. In brief:
   - At startup, before any head event, the indexer reads the head block's
     header (`/eth/v1/beacon/headers/head`) for its state root and slot, so
     every state is fetched by root.
+  - A 404 for the state is retried for about 2 s: Lighthouse announces a
+    head about 20 ms before it can serve that state.
   - A missing state, or a state whose slot differs from the head event's,
     counts as a failed fetch and is not published. Publishing it would
     record the wrong state under the event's root, and a repeat of that
