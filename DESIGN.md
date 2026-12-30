@@ -745,9 +745,11 @@ error response, which is safe in both cases.
 `Indexer.Current()` is `nil`.** That is all six, including
 `validator/eth1/{address}`, which reads it for `validatorindex`. A strict
 middleware (`internal/api/index.go`) handles this for every operation listed
-in `indexOperations`. It loads the index once per request and puts it in the
-request context, where the handler reads it with `indexFrom(ctx)`, or it
-answers 503 without calling the handler. It lists the four
+in `indexOperations`. It answers 503 without calling the handler, or lets the
+handler read the index with `indexFrom(ctx)`, which returns the same index for
+the whole request. The index is loaded on the first call, so a handler that
+waits for the database calls it afterwards: requests queued for a connection
+would otherwise keep a replaced index in memory. It lists the four
 beacon-backed operations and `validator/eth1/{address}`. The deposits endpoint loads the gap snapshot instead and uses the index inside it,
 and returns 503 under the gap rules (see [Safety: freshness](#safety-freshness)).
 Applying an index staleness rule (`max-index-lag`) to the other
