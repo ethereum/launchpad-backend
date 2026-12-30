@@ -400,11 +400,16 @@ func TestOptimisticStatusChangeOnSameRoot(t *testing.T) {
 	f.mu.Unlock()
 	f.sendHead(7)
 	waitFor(t, "no longer optimistic", func() bool { return !idx.Current().Optimistic })
-	select {
-	case <-changed:
-	default:
-		t.Error("Changed not closed: the deposit gap would keep the optimistic index")
-	}
+	// Closed just after the index is stored, so it may take a moment. If it
+	// stayed open, the deposit gap would keep the optimistic index.
+	waitFor(t, "Changed to close", func() bool {
+		select {
+		case <-changed:
+			return true
+		default:
+			return false
+		}
+	})
 	if got := idx.Current(); got == first || got.Slot != 7 {
 		t.Errorf("index %p slot %d, want a new index for slot 7", got, got.Slot)
 	}
