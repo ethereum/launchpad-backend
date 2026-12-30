@@ -69,7 +69,7 @@ Two frontend pull requests, on the `jshufro` fork, target `dev` in
 | Deposit signature verification | Done: `internal/deposit`, blst. Tested on real Mainnet deposits, valid and invalid. |
 | Deposit-backed handler (`validator/eth1/{address}`) | Done: `internal/api/deposits.go`, with the schema, chain and cursor freshness 503s. |
 | CI (GitHub Actions, golangci-lint) | Done: `.github/workflows/ci.yml` and `.golangci.yml`. |
-| Container image and ghcr releases | Done: `Dockerfile`, `docker-compose.example.yaml` (run against Mainnet) and `.github/workflows/release.yml`. No release has been tagged yet. |
+| Container image and ghcr releases | Done: `Dockerfile`, `docker-compose.example.yaml` (run against Mainnet) and `.github/workflows/release.yml`. |
 | CORS, health checks, Prometheus metrics | Done (`internal/api/cors.go`, `internal/api/health.go`, `internal/api/metrics.go`, `internal/beacon/metrics.go`, `internal/depositindexer/metrics.go`, `internal/gap/metrics.go`). |
 | Tested against a real beacon or execution node | Yes: the beacon handlers and the deposit indexer on Mainnet, through Compose, and the deposit gap on Mainnet and Hoodi. |
 
