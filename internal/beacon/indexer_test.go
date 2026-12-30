@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -38,6 +39,8 @@ type fakeClient struct {
 	// wrongSlot serves each state one slot later than its root says, and
 	// noState serves no state at all.
 	wrongSlot, noState bool
+	// notFound is how many state fetches answer 404.
+	notFound int
 }
 
 func (f *fakeClient) BeaconBlockHeader(_ context.Context, opts *api.BeaconBlockHeaderOpts) (*api.Response[*apiv1.BeaconBlockHeader], error) {
@@ -73,6 +76,10 @@ func (f *fakeClient) BeaconState(ctx context.Context, opts *api.BeaconStateOpts)
 	f.mu.Lock()
 	f.requested = append(f.requested, opts.State)
 	release, fail, wrongSlot, noState := f.release, f.fail, f.wrongSlot, f.noState
+	notFound := f.notFound > 0
+	if notFound {
+		f.notFound--
+	}
 	f.mu.Unlock()
 	if release != nil {
 		select {
@@ -83,6 +90,9 @@ func (f *fakeClient) BeaconState(ctx context.Context, opts *api.BeaconStateOpts)
 	}
 	if fail {
 		return nil, errors.New("boom")
+	}
+	if notFound {
+		return nil, fmt.Errorf("fetch: %w", &api.Error{Method: http.MethodGet, StatusCode: http.StatusNotFound})
 	}
 	if noState {
 		return &api.Response[*spec.VersionedBeaconState]{}, nil
@@ -265,6 +275,38 @@ func TestKeepsPreviousIndexOnFailure(t *testing.T) {
 	}
 	if got := idx.Current().Slot; got != 1 {
 		t.Errorf("slot %d after failed fetch, want 1", got)
+	}
+}
+
+// Some nodes announce a head just before they can serve its state.
+func TestRetriesStateNotFound(t *testing.T) {
+	old := notFoundRetries
+	notFoundRetries = []time.Duration{time.Millisecond, time.Millisecond}
+	f := &fakeClient{}
+	// Registered before start's cleanup, so it runs after Run has stopped.
+	t.Cleanup(func() { notFoundRetries = old })
+	idx := start(t, f)
+	waitFor(t, "startup index", slotIs(idx, 1))
+
+	f.mu.Lock()
+	f.notFound = 2
+	f.mu.Unlock()
+	sendAndWait(t, idx, f, 2)
+	if got := idx.Current().Slot; got != 2 {
+		t.Errorf("slot %d after two 404s, want 2", got)
+	}
+
+	// A state that stays missing is given up on.
+	f.mu.Lock()
+	f.notFound = 100
+	f.mu.Unlock()
+	before := len(f.requests())
+	sendAndWait(t, idx, f, 3)
+	if n := len(f.requests()) - before; n != 3 {
+		t.Errorf("%d requests for a missing state, want 3", n)
+	}
+	if got := idx.Current().Slot; got != 2 {
+		t.Errorf("slot %d after a missing state, want 2", got)
 	}
 }
 
