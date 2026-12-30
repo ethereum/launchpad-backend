@@ -35,8 +35,7 @@ cp docker-compose.example.yaml docker-compose.yaml
 docker compose up --build
 ```
 
-Releases will be published as `ghcr.io/ethereum/launchpad-backend:X.Y.Z`
-(none is tagged yet). Pass `api` or `deposit-indexer` as the command.
+Releases are published as `ghcr.io/ethereum/launchpad-backend:X.Y.Z`. Pass `api` or `deposit-indexer` as the command.
 
 ## Contributing
 
